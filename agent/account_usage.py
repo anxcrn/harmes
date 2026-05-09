@@ -348,18 +348,36 @@ def _resolve_codex_usage_url(base_url: str) -> str:
     return normalized + "/api/codex/usage"
 
 
-def _fetch_codex_account_usage() -> Optional[AccountUsageSnapshot]:
-    creds = resolve_codex_runtime_credentials(refresh_if_expiring=True)
-    token_data = _read_codex_tokens()
-    tokens = token_data.get("tokens") or {}
-    account_id = str(tokens.get("account_id", "") or "").strip() or None
+def _fetch_codex_account_usage(
+    *,
+    base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    account_id: Optional[str] = None,
+) -> Optional[AccountUsageSnapshot]:
+    """Fetch ChatGPT/Codex account usage.
+
+    When an explicit access token is provided (for example from a selected
+    credential-pool entry), use it instead of the singleton Hermes auth store so
+    automatic footers don't show usage for a different Codex OAuth account.
+    """
+    if api_key:
+        creds = {
+            "api_key": str(api_key).strip(),
+            "base_url": (base_url or "").strip().rstrip("/") or "https://chatgpt.com/backend-api/codex",
+        }
+        resolved_account_id = str(account_id or "").strip() or None
+    else:
+        creds = resolve_codex_runtime_credentials(refresh_if_expiring=True)
+        token_data = _read_codex_tokens()
+        tokens = token_data.get("tokens") or {}
+        resolved_account_id = str(tokens.get("account_id", "") or "").strip() or None
     headers = {
         "Authorization": f"Bearer {creds['api_key']}",
         "Accept": "application/json",
         "User-Agent": "codex-cli",
     }
-    if account_id:
-        headers["ChatGPT-Account-Id"] = account_id
+    if resolved_account_id:
+        headers["ChatGPT-Account-Id"] = resolved_account_id
     with httpx.Client(timeout=15.0) as client:
         response = client.get(_resolve_codex_usage_url(creds.get("base_url", "")), headers=headers)
         response.raise_for_status()
@@ -540,7 +558,7 @@ def fetch_account_usage(
         return None
     try:
         if normalized == "openai-codex":
-            return _fetch_codex_account_usage()
+            return _fetch_codex_account_usage(base_url=base_url, api_key=api_key)
         if normalized == "anthropic":
             return _fetch_anthropic_account_usage()
         if normalized == "openrouter":
