@@ -68,6 +68,12 @@ def test_resume_pending_is_cleared_only_after_successful_turn():
     assert _should_clear_resume_pending_after_turn({"failed": True}) is False
     assert _should_clear_resume_pending_after_turn({"partial": True}) is False
     assert _should_clear_resume_pending_after_turn({"error": "boom"}) is False
+    assert _should_clear_resume_pending_after_turn(
+        {"final_response": "⚠️ Provider authentication failed: credential_pool_exhausted"}
+    ) is False
+    assert _should_clear_resume_pending_after_turn(
+        {"final_response": "⏱️ The model provider is rate-limiting requests. Please wait."}
+    ) is False
 
 
 def _make_source(platform=Platform.TELEGRAM, chat_id="123", user_id="u1"):
@@ -900,6 +906,91 @@ async def test_startup_auto_resume_schedules_fresh_pending_sessions():
 
 
 @pytest.mark.asyncio
+async def test_startup_auto_resume_uses_last_user_message_id_as_reply_anchor():
+    """Synthetic resume turns must not reply to stale SessionEntry.origin ids."""
+    runner, adapter = make_restart_runner()
+    source = SessionSource(
+        platform=Platform.TELEGRAM,
+        chat_id="resume-chat",
+        chat_type="dm",
+        user_id="u1",
+        thread_id="topic-1",
+        message_id="old-origin-anchor",
+    )
+    pending_entry = SessionEntry(
+        session_key="agent:main:telegram:dm:resume-chat:topic-1",
+        session_id="sid",
+        created_at=datetime.now(),
+        updated_at=datetime.now(),
+        origin=source,
+        platform=Platform.TELEGRAM,
+        chat_type="dm",
+        resume_pending=True,
+        resume_reason="restart_timeout",
+        last_resume_marked_at=datetime.now(),
+    )
+    runner.session_store._entries = {pending_entry.session_key: pending_entry}
+    runner.session_store.load_transcript = MagicMock(return_value=[
+        {
+            "role": "user",
+            "content": "finish this",
+            "message_id": "fresh-user-anchor",
+            "timestamp": time.time() - 20,
+        },
+        {"role": "tool", "content": "partial result", "timestamp": time.time() - 10},
+    ])
+    adapter.handle_message = AsyncMock()
+
+    scheduled = runner._schedule_resume_pending_sessions()
+    await asyncio.sleep(0)
+
+    assert scheduled == 1
+    event = adapter.handle_message.await_args.args[0]
+    assert event.internal is True
+    assert event.message_id == "fresh-user-anchor"
+    assert event.source.message_id == "fresh-user-anchor"
+
+
+@pytest.mark.asyncio
+async def test_startup_auto_resume_clears_stale_origin_reply_anchor_when_no_user_anchor():
+    runner, adapter = make_restart_runner()
+    source = SessionSource(
+        platform=Platform.TELEGRAM,
+        chat_id="resume-chat",
+        chat_type="dm",
+        user_id="u1",
+        thread_id="topic-1",
+        message_id="old-origin-anchor",
+    )
+    pending_entry = SessionEntry(
+        session_key="agent:main:telegram:dm:resume-chat:topic-1",
+        session_id="sid",
+        created_at=datetime.now(),
+        updated_at=datetime.now(),
+        origin=source,
+        platform=Platform.TELEGRAM,
+        chat_type="dm",
+        resume_pending=True,
+        resume_reason="restart_timeout",
+        last_resume_marked_at=datetime.now(),
+    )
+    runner.session_store._entries = {pending_entry.session_key: pending_entry}
+    runner.session_store.load_transcript = MagicMock(return_value=[
+        {"role": "user", "content": "finish this", "timestamp": time.time() - 20},
+        {"role": "tool", "content": "partial result", "timestamp": time.time() - 10},
+    ])
+    adapter.handle_message = AsyncMock()
+
+    scheduled = runner._schedule_resume_pending_sessions()
+    await asyncio.sleep(0)
+
+    assert scheduled == 1
+    event = adapter.handle_message.await_args.args[0]
+    assert event.message_id is None
+    assert event.source.message_id is None
+
+
+@pytest.mark.asyncio
 async def test_startup_auto_resume_includes_crash_recovery():
     """Crash-recovered sessions (reason=restart_interrupted) are also auto-resumed.
 
@@ -1270,6 +1361,43 @@ async def test_restart_home_channel_notification_not_deduped_across_threads():
     assert len(adapter.sent) == 2
     assert adapter.sent_calls[0][2] == {"thread_id": "topic-7"}
     assert adapter.sent_calls[1][2] is None
+
+
+@pytest.mark.asyncio
+async def test_shutdown_notification_prefers_live_cached_reply_anchor():
+    """Active-turn notices should reply to the current message, not old origin."""
+    runner, adapter = make_restart_runner()
+    runner._restart_requested = True
+    session_key = "agent:main:telegram:dm:999:topic-7"
+    runner.session_store._entries[session_key] = MagicMock(
+        origin=SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="999",
+            chat_type="dm",
+            user_id="u1",
+            thread_id="topic-7",
+            message_id="old-origin-anchor",
+        )
+    )
+    runner._cache_session_source(
+        session_key,
+        SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="999",
+            chat_type="dm",
+            user_id="u1",
+            thread_id="topic-7",
+            message_id="fresh-live-anchor",
+        ),
+    )
+    runner._running_agents[session_key] = MagicMock()
+
+    await runner._notify_active_sessions_of_shutdown()
+
+    assert len(adapter.sent_calls) == 1
+    metadata = adapter.sent_calls[0][2]
+    assert metadata["thread_id"] == "topic-7"
+    assert metadata["telegram_reply_to_message_id"] == "fresh-live-anchor"
 
 
 @pytest.mark.asyncio
