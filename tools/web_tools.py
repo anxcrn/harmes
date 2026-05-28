@@ -145,7 +145,7 @@ def _load_web_config() -> dict:
 # ``web.search_backend`` / ``web.extract_backend``). Kept as a single source of
 # truth for config validation across the selection helpers.
 _KNOWN_WEB_BACKENDS = frozenset(
-    {"parallel", "firecrawl", "tavily", "exa", "searxng", "brave-free", "ddgs", "xai"}
+    {"parallel", "firecrawl", "tavily", "exa", "searxng", "brave-free", "ddgs", "xai", "oxylabs"}
 )
 
 # Backends that only service web_search (their provider's ``supports_extract()``
@@ -193,6 +193,7 @@ def _get_backend(capability: str = "search") -> str:
         # can't service web_extract); ddgs stays reachable via web.backend=ddgs.
         ("parallel", True),
         ("ddgs", _ddgs_package_importable()),
+        ("oxylabs", _has_env("OXYLABS_AI_STUDIO_API_KEY")),
     )
     for backend, available in backend_candidates:
         if not available:
@@ -279,6 +280,8 @@ def _is_backend_available(backend: str) -> bool:
             return has_xai_credentials()
         except Exception:
             return False
+    if backend == "oxylabs":
+        return _has_env("OXYLABS_AI_STUDIO_API_KEY")
     return False
 
 
