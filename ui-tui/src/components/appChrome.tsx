@@ -396,6 +396,8 @@ export function StatusRule({
   model,
   modelFast,
   modelReasoningEffort,
+  sessionTitle,
+  statusLabel,
   indicatorStyle = 'kaomoji',
   notice,
   usage,
@@ -424,33 +426,43 @@ export function StatusRule({
 
   const bar = !segs.compactCtx && usage.context_max ? ctxBar(pct) : ''
   const modelText = modelLabel(model, modelReasoningEffort, modelFast)
+  const hostLabel = (statusLabel ?? '').trim()
+  const titleText = (sessionTitle ?? '').trim()
+  const statusText = hostLabel || status
 
   // A credits notice replaces the status/verb slot, but only when idle —
-  // while busy the FaceTicker always wins (R1 render priority). The notice
-  // text carries its own glyph; we only tint it (R1) and let it shrink (R3-M7).
+  // while busy the FaceTicker normally wins (R1 render priority). If a host
+  // label exists, it remains visible as identity-critical statusbar state and
+  // the notice moves into the shrinkable title/notice lane.
   const showNotice = !busy && !!notice?.text
+  const showHostLabel = !!hostLabel
   // The notice slot is shrinkable (flexShrink={1}, truncate-end), so reserve
   // only a small bounded width for it in the essentials budget — enough that
   // a short notice never gets crushed, but a long one ellipsizes instead of
   // shoving `model │ ctx` off-screen (R3-M7). Cap at the notice's own width
   // so short notices reserve exactly what they need.
   const NOTICE_RESERVE_MAX = 24
+  const TITLE_RESERVE_MAX = 30
   const noticeReserve = showNotice ? Math.min(stringWidth(notice!.text), NOTICE_RESERVE_MAX) : 0
+  const titleReserve = titleText ? Math.min(stringWidth(titleText), TITLE_RESERVE_MAX) : 0
 
   // Width of the must-keep left segments (indicator + model + context). They
   // are pinned (never shrink) and reserved so the cwd/branch on the right
   // yields first. The busy face width depends on the active /indicator style
   // (kaomoji is wide + verb; unicode is a bare 1-col spinner). When a notice
   // occupies the slot it reserves only `noticeReserve` (it shrinks/truncates).
-  const slotWidth = busy
-    ? busyIndicatorWidth(indicatorStyle, turnStartedAt != null)
-    : showNotice
-      ? noticeReserve
-      : stringWidth(status)
+  const slotWidth = showHostLabel
+    ? stringWidth(statusText)
+    : busy
+      ? busyIndicatorWidth(indicatorStyle, turnStartedAt != null)
+      : showNotice
+        ? noticeReserve
+        : stringWidth(statusText)
 
   const essentialWidth =
     stringWidth('─ ') +
     slotWidth +
+    (titleReserve ? stringWidth(' │ ') + titleReserve : 0) +
     stringWidth(' │ ') +
     stringWidth(modelText) +
     (ctxLabel ? stringWidth(' │ ') + stringWidth(ctxLabel) : 0)
@@ -464,6 +476,7 @@ export function StatusRule({
   // mid-segment, so status/model/context are never crushed.
   const SEP = stringWidth(' │ ')
   let tailBudget = Math.max(0, leftWidth - essentialWidth)
+
   const fits = (w: number) => {
     if (tailBudget >= w) {
       tailBudget -= w
@@ -477,6 +490,7 @@ export function StatusRule({
   const sessionCountText = liveSessionCount > 0 ? statusSessionCountLabel(liveSessionCount) : ''
   const compressions = typeof usage.compressions === 'number' ? usage.compressions : 0
   const costText = typeof usage.cost_usd === 'number' ? `$${usage.cost_usd.toFixed(4)}` : ''
+
   // Dev-only readout (HERMES_DEV_CREDITS). The server omits the key entirely unless the
   // flag is on, so this segment self-hides for normal users. micros→cents is allowed money
   // math (display formatting) — never parseFloat a *_usd. Signed: a mid-session top-up that
@@ -519,11 +533,11 @@ export function StatusRule({
             ellipsizes instead of crushing model │ ctx (R3-M7). */}
         <Box flexDirection="row" flexShrink={0}>
           <Text color={t.color.border}>{'─ '}</Text>
-          {busy ? (
+          {busy && !showHostLabel ? (
             <FaceTicker color={statusColor} startedAt={turnStartedAt} style={indicatorStyle} />
-          ) : showNotice ? null : (
+          ) : showNotice && !showHostLabel ? null : (
             <Text color={statusColor} wrap="truncate-end">
-              {status}
+              {statusText}
             </Text>
           )}
         </Box>
@@ -533,7 +547,15 @@ export function StatusRule({
         {showNotice ? (
           <Box flexDirection="row" flexShrink={1} overflow="hidden">
             <Text color={noticeColor(notice!.level, t)} wrap="truncate-end">
-              {notice!.text}
+              {`${showHostLabel ? ' │ ' : ''}${notice!.text}`}
+            </Text>
+          </Box>
+        ) : null}
+        {titleText ? (
+          <Box flexDirection="row" flexShrink={1} overflow="hidden">
+            <Text color={t.color.sessionLabel} wrap="truncate-end">
+              {' │ '}
+              {titleText}
             </Text>
           </Box>
         ) : null}
@@ -732,6 +754,8 @@ interface StatusRuleProps {
   model: string
   modelFast?: boolean
   modelReasoningEffort?: string
+  sessionTitle?: string
+  statusLabel?: string
   indicatorStyle?: IndicatorStyle
   notice?: Notice | null
   sessionStartedAt?: null | number

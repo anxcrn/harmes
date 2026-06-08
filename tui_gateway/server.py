@@ -1804,8 +1804,18 @@ def _session_info(agent, session: dict | None = None) -> dict:
                 session = candidate
                 break
     cwd = _session_cwd(session)
-    cfg_personality = ((_load_cfg().get("display") or {}).get("personality") or "")
+    cfg = _load_cfg()
+    display_cfg = cfg.get("display") or {}
+    cfg_personality = (display_cfg.get("personality") or "")
     personality = (session or {}).get("personality", cfg_personality)
+    session_key = str((session or {}).get("session_key") or getattr(agent, "session_id", "") or "")
+    title = ""
+    if session is not None and session_key:
+        try:
+            title = _session_live_title(session, session_key)
+        except Exception:
+            title = str(session.get("pending_title") or "").strip()
+    status_label = str(os.getenv("HERMES_STATUS_LABEL") or display_cfg.get("status_label") or "").strip()
     reasoning_config = getattr(agent, "reasoning_config", None)
     reasoning_effort = ""
     if (
@@ -1844,6 +1854,8 @@ def _session_info(agent, session: dict | None = None) -> dict:
         "cwd": cwd,
         "branch": _git_branch_for_cwd(cwd),
         "personality": str(personality or ""),
+        "status_label": status_label,
+        "title": title,
         "running": bool((session or {}).get("running")),
         "desktop_contract": DESKTOP_BACKEND_CONTRACT,
         "version": "",
@@ -3509,12 +3521,18 @@ def _find_live_session_by_key(session_key: str) -> tuple[str, dict] | None:
 def _fallback_session_info(session: dict) -> dict:
     agent = session.get("agent")
     if agent is not None:
-        return _session_info(agent)
+        return _session_info(agent, session)
+    display_cfg = (_load_cfg().get("display") or {})
+    status_label = str(os.getenv("HERMES_STATUS_LABEL") or display_cfg.get("status_label") or "").strip()
+    key = str(session.get("session_key") or "")
     return {
         "cwd": os.getenv("TERMINAL_CWD", os.getcwd()),
         "lazy": True,
         "model": _resolve_model(),
+        "reasoning_effort": str((_load_reasoning_config() or {}).get("effort") or ""),
         "skills": {},
+        "status_label": status_label,
+        "title": _session_live_title(session, key) if key else str(session.get("pending_title") or "").strip(),
         "tools": {},
     }
 

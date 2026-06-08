@@ -238,6 +238,10 @@ export const coreCommands: SlashCommand[] = [
           ctx.guarded<SessionTitleResponse>(r => {
             const next = (r?.title ?? title).trim()
             const suffix = r?.pending ? ' (queued while session initializes)' : ''
+            patchUiState(state => ({
+              ...state,
+              info: state.info ? { ...state.info, title: next } : state.info
+            }))
             ctx.transcript.sys(`session title set: ${next}${suffix}`)
           })
         )
