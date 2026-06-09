@@ -123,6 +123,21 @@ describe('StatusRule host/session/model identity', () => {
     expect(rendered).toContain('gpt 5.5 high')
   })
 
+  it('keeps medium reasoning visible because effort is identity-critical', () => {
+    const element = StatusRule({
+      ...baseProps,
+      cols: 120,
+      model: 'gpt-5.5',
+      modelReasoningEffort: 'medium',
+      statusLabel: '맥북'
+    })
+
+    const rendered = textContent(element)
+
+    expect(rendered).toContain('맥북')
+    expect(rendered).toContain('gpt 5.5 medium')
+  })
+
   it('keeps the host label visible while busy instead of replacing it with the spinner', () => {
     const element = StatusRule({
       ...baseProps,

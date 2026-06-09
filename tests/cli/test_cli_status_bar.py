@@ -3,15 +3,18 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from cli import HermesCLI
+from cli import CLI_CONFIG, HermesCLI
 
 
 def _make_cli(model: str = "anthropic/claude-sonnet-4-20250514"):
     cli_obj = HermesCLI.__new__(HermesCLI)
     cli_obj.model = model
+    cli_obj.session_id = "test-session"
     cli_obj.session_start = datetime.now() - timedelta(minutes=14, seconds=32)
     cli_obj.conversation_history = [{"role": "user", "content": "hi"}]
     cli_obj.agent = None
+    cli_obj._pending_title = None
+    cli_obj._session_db = None
     return cli_obj
 
 
@@ -80,6 +83,69 @@ class TestCLIStatusBar:
         assert "6%" in text
         assert "$0.06" not in text  # cost hidden by default
         assert "15m" in text
+
+    def test_build_status_bar_text_includes_host_and_reasoning(self):
+        cli_obj = _attach_agent(
+            _make_cli("gpt-5.5"),
+            prompt_tokens=10_230,
+            completion_tokens=2_220,
+            total_tokens=12_450,
+            api_calls=7,
+            context_tokens=12_450,
+            context_length=200_000,
+        )
+
+        with patch.dict(CLI_CONFIG["display"], {"status_label": "맥북"}), patch.dict(
+            CLI_CONFIG["agent"], {"reasoning_effort": "high"}
+        ):
+            text = cli_obj._build_status_bar_text(width=120)
+
+        assert "⚕ 맥북 │ gpt-5.5 high" in text
+        assert "12.4K/200K" in text
+
+    def test_build_status_bar_text_includes_session_title(self):
+        cli_obj = _attach_agent(
+            _make_cli("gpt-5.5"),
+            prompt_tokens=10_230,
+            completion_tokens=2_220,
+            total_tokens=12_450,
+            api_calls=7,
+            context_tokens=12_450,
+            context_length=200_000,
+        )
+        cli_obj._session_db = SimpleNamespace(get_session_title=lambda sid: "상태바 세션명")
+
+        with patch.dict(CLI_CONFIG["display"], {"status_label": "맥북"}), patch.dict(
+            CLI_CONFIG["agent"], {"reasoning_effort": "high"}
+        ):
+            text = cli_obj._build_status_bar_text(width=120)
+
+        assert "⚕ 맥북 │ 상태바 세션명 │ gpt-5.5 high" in text
+
+    def test_status_bar_fragment_trim_preserves_semantic_styles(self):
+        cli_obj = _attach_agent(
+            _make_cli("gpt-5.5"),
+            prompt_tokens=10_230,
+            completion_tokens=2_220,
+            total_tokens=12_450,
+            api_calls=7,
+            context_tokens=110_000,
+            context_length=200_000,
+        )
+        cli_obj._status_bar_visible = True
+
+        with patch.dict(CLI_CONFIG["display"], {"status_label": "맥북"}), patch.dict(
+            CLI_CONFIG["agent"], {"reasoning_effort": "high"}
+        ), patch.object(cli_obj, "_get_tui_terminal_width", return_value=28):
+            frags = cli_obj._get_status_bar_fragments()
+
+        rendered = "".join(text for _, text in frags)
+        styles = [style for style, text in frags if text]
+
+        assert cli_obj._status_bar_display_width(rendered) <= 28
+        assert any("status-bar-strong" in style for style in styles)
+        assert any("status-bar-warn" in style for style in styles)
+        assert len({style for style in styles}) > 1
 
     def test_post_compression_sentinel_does_not_render_negative(self):
         """Right after a compression, last_prompt_tokens is parked at the -1
