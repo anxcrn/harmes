@@ -493,7 +493,16 @@ def create_project(
         timeout=30.0,
     )
     resp.raise_for_status()
-    return resp.json()
+    data = resp.json() or {}
+    if isinstance(data, dict):
+        if data.get("succeed") is False:
+            raise RuntimeError(
+                f"Photon create-project failed: {data.get('message') or data}"
+            )
+        wrapped = data.get("data")
+        if isinstance(wrapped, dict):
+            return wrapped
+    return data
 
 
 # ---------------------------------------------------------------------------
