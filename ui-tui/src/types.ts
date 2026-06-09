@@ -154,7 +154,9 @@ export interface SessionInfo {
   release_date?: string
   service_tier?: string
   skills: Record<string, string[]>
+  status_label?: string
   system_prompt?: string
+  title?: string
   tools: Record<string, string[]>
   update_behind?: number | null
   update_command?: string

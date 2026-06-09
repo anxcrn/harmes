@@ -101,13 +101,62 @@ const baseProps = {
   statusColor: DEFAULT_THEME.color.ok,
   t: DEFAULT_THEME,
   turnStartedAt: null,
-  usage: { context_max: 200_000, context_percent: 25, context_used: 50_000, total: 50_000 },
+  usage: { calls: 0, context_max: 200_000, context_percent: 25, context_used: 50_000, input: 0, output: 0, total: 50_000 },
   voiceLabel: ''
 }
+
+describe('StatusRule host/session/model identity', () => {
+  it('shows configured host label, live session title, model, and reasoning effort', () => {
+    const element = StatusRule({
+      ...baseProps,
+      cols: 120,
+      model: 'gpt-5.5',
+      modelReasoningEffort: 'high',
+      sessionTitle: 'TUI statusbar regression',
+      statusLabel: '맥북'
+    })
+
+    const rendered = textContent(element)
+
+    expect(rendered).toContain('맥북')
+    expect(rendered).toContain('TUI statusbar regression')
+    expect(rendered).toContain('gpt 5.5 high')
+  })
+
+  it('keeps medium reasoning visible because effort is identity-critical', () => {
+    const element = StatusRule({
+      ...baseProps,
+      cols: 120,
+      model: 'gpt-5.5',
+      modelReasoningEffort: 'medium',
+      statusLabel: '맥북'
+    })
+
+    const rendered = textContent(element)
+
+    expect(rendered).toContain('맥북')
+    expect(rendered).toContain('gpt 5.5 medium')
+  })
+
+  it('keeps the host label visible while busy instead of replacing it with the spinner', () => {
+    const element = StatusRule({
+      ...baseProps,
+      busy: true,
+      statusLabel: '맥북',
+      turnStartedAt: Date.now()
+    })
+
+    const rendered = textContent(element)
+
+    expect(rendered).toContain('맥북')
+    expect(rendered).not.toContain('working')
+  })
+})
 
 describe('StatusRule session count click target', () => {
   it('makes the live session count itself clickable', () => {
     const openSwitcher = vi.fn()
+
     const element = StatusRule({
       bgCount: 0,
       busy: false,
@@ -122,7 +171,7 @@ describe('StatusRule session count click target', () => {
       statusColor: DEFAULT_THEME.color.ok,
       t: DEFAULT_THEME,
       turnStartedAt: null,
-      usage: { total: 0 },
+      usage: { calls: 0, input: 0, output: 0, total: 0 },
       voiceLabel: ''
     })
 
@@ -148,7 +197,7 @@ describe('StatusRule session count click target', () => {
       statusColor: DEFAULT_THEME.color.ok,
       t: DEFAULT_THEME,
       turnStartedAt: null,
-      usage: { context_max: 200_000, context_percent: 25, context_used: 50_000, cost_usd: 0.5, total: 50_000 },
+      usage: { calls: 0, context_max: 200_000, context_percent: 25, context_used: 50_000, cost_usd: 0.5, input: 0, output: 0, total: 50_000 },
       voiceLabel: 'voice off'
     })
 
@@ -201,6 +250,7 @@ describe('StatusRule credits notice render priority', () => {
       ...baseProps,
       notice: { key: 'credits.depleted', kind: 'sticky', level: 'error', text: '✕ exhausted' }
     })
+
     const errText = findElementWithText(errEl, '✕ exhausted')
     expect(errText?.props.color).toBe(DEFAULT_THEME.color.error)
 
@@ -208,6 +258,7 @@ describe('StatusRule credits notice render priority', () => {
       ...baseProps,
       notice: { key: 'credits.restored', kind: 'ttl', level: 'success', text: '✓ restored', ttl_ms: 8000 }
     })
+
     const okText = findElementWithText(okEl, '✓ restored')
     expect(okText?.props.color).toBe(DEFAULT_THEME.color.statusGood)
   })
@@ -217,6 +268,7 @@ describe('StatusRule credits notice render priority', () => {
       ...baseProps,
       notice: { key: 'credits.90', kind: 'sticky', level: 'warn', text: '⚠ 90% used' }
     })
+
     const noticeText = findElementWithText(element, '90% used')
 
     // The leaf carries exactly the policy text — no extra prepended glyph.
@@ -225,6 +277,7 @@ describe('StatusRule credits notice render priority', () => {
 
   it('the notice text is the shrinkable element (flexShrink=1 + truncate-end) so a long notice ellipsizes', () => {
     const longText = '⚠ ' + 'x'.repeat(200)
+
     const element = StatusRule({
       ...baseProps,
       cols: 50,
@@ -241,18 +294,26 @@ describe('StatusRule credits notice render priority', () => {
         if (Array.isArray(node)) {
           for (const c of node) {
             const f = findShrinkBoxContaining(c)
-            if (f) return f
+
+            if (f) {
+              return f
+            }
           }
         }
+
         return null
       }
+
       if (node.props.flexShrink === 1 && textContent(node).includes('xxxxx') && node.type !== StatusRule) {
         // Prefer the closest shrink box that wraps the notice text.
         const deeper = findShrinkBoxContaining(node.props.children)
+
         return deeper ?? node
       }
+
       return findShrinkBoxContaining(node.props.children)
     }
+
     const shrinkBox = findShrinkBoxContaining(element)
     expect(shrinkBox).not.toBeNull()
 

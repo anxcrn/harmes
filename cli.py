@@ -3759,6 +3759,52 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         emoji = "⏱" if live else "⏲"
         return f"{emoji} {time_str}"
 
+    def _status_bar_identity_labels(self) -> tuple[str, str]:
+        """Return compact host/status and reasoning labels for the CLI bar."""
+        display_cfg = CLI_CONFIG.get("display", {}) if isinstance(CLI_CONFIG, dict) else {}
+        host_label = str(
+            os.getenv("HERMES_STATUS_LABEL")
+            or os.getenv("HERMES_STATUS_HOST_LABEL")
+            or (display_cfg.get("status_label") if isinstance(display_cfg, dict) else "")
+            or ""
+        ).strip()
+
+        reasoning_label = ""
+        agent = getattr(self, "agent", None)
+        reasoning_config = getattr(agent, "reasoning_config", None) or getattr(self, "reasoning_config", None)
+        if isinstance(reasoning_config, dict):
+            if reasoning_config.get("enabled") is False:
+                reasoning_label = "off"
+            else:
+                reasoning_label = str(reasoning_config.get("effort", "") or "").strip().lower()
+
+        if not reasoning_label:
+            agent_cfg = CLI_CONFIG.get("agent", {}) if isinstance(CLI_CONFIG, dict) else {}
+            raw_effort = agent_cfg.get("reasoning_effort", "") if isinstance(agent_cfg, dict) else ""
+            reasoning_label = str(raw_effort or "").strip().lower()
+
+        if reasoning_label == "none":
+            reasoning_label = "off"
+        return host_label, reasoning_label
+
+    @staticmethod
+    def _status_bar_model_with_reasoning(model_short: str, reasoning_label: str) -> str:
+        return f"{model_short} {reasoning_label}" if reasoning_label else model_short
+
+    def _status_bar_session_title(self) -> str:
+        """Return the live session title for the CLI status bar, if known."""
+        title = str(getattr(self, "_pending_title", None) or "").strip()
+        if not title:
+            session_db = getattr(self, "_session_db", None)
+            session_id = str(getattr(self, "session_id", "") or "")
+            if session_db is not None and session_id:
+                try:
+                    title = str(session_db.get_session_title(session_id) or "").strip()
+                except Exception:
+                    title = ""
+        title = " ".join(title.split())
+        return f"{title[:37]}..." if len(title) > 40 else title
+
     def _get_status_bar_snapshot(self) -> Dict[str, Any]:
         # Prefer the agent's model name — it updates on fallback.
         # self.model reflects the originally configured model and never
@@ -3773,9 +3819,15 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
             model_short = f"{model_short[:23]}..."
 
         elapsed_seconds = max(0.0, (datetime.now() - self.session_start).total_seconds())
+        status_label, reasoning_effort = self._status_bar_identity_labels()
+        session_title = self._status_bar_session_title()
         snapshot = {
             "model_name": model_name,
             "model_short": model_short,
+            "status_label": status_label,
+            "session_title": session_title,
+            "reasoning_effort": reasoning_effort,
+            "model_status_label": self._status_bar_model_with_reasoning(model_short, reasoning_effort),
             "duration": format_duration_compact(elapsed_seconds),
             "prompt_elapsed": self._format_prompt_elapsed(
                 getattr(self, "_prompt_start_time", None),
@@ -3865,6 +3917,15 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         except Exception:
             return len(text or "")
 
+    @staticmethod
+    def _status_bar_reasoning_style(effort: str) -> str:
+        value = str(effort or "").strip().lower()
+        if value in {"high", "xhigh"}:
+            return "class:status-bar-warn"
+        if value in {"off", "none"}:
+            return "class:status-bar-dim"
+        return "class:status-bar-strong" if value else "class:status-bar-dim"
+
     @classmethod
     def _trim_status_bar_text(cls, text: str, max_width: int) -> str:
         """Trim status-bar text to a single terminal row."""
@@ -3892,6 +3953,46 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
             out.append(ch)
             width += ch_width
         return "".join(out).rstrip() + ellipsis
+
+    @classmethod
+    def _trim_status_bar_fragments(cls, fragments, max_width: int):
+        """Trim prompt_toolkit fragments without dropping semantic style classes."""
+        if max_width <= 0:
+            return []
+        total_width = sum(cls._status_bar_display_width(text) for _, text in fragments)
+        if total_width <= max_width:
+            return fragments
+
+        try:
+            from prompt_toolkit.utils import get_cwidth
+        except Exception:
+            get_cwidth = None
+
+        ellipsis = "..."
+        ellipsis_width = cls._status_bar_display_width(ellipsis)
+        if max_width <= ellipsis_width:
+            return [(fragments[0][0] if fragments else "class:status-bar", ellipsis[:max_width])]
+
+        trimmed = []
+        width = 0
+        last_style = fragments[0][0] if fragments else "class:status-bar"
+        for style, text in fragments:
+            if not text:
+                continue
+            last_style = style
+            out = []
+            for ch in text:
+                ch_width = get_cwidth(ch) if get_cwidth else len(ch)
+                if width + ch_width + ellipsis_width > max_width:
+                    if out:
+                        trimmed.append((style, "".join(out).rstrip()))
+                    trimmed.append((style or last_style or "class:status-bar", ellipsis))
+                    return [(s, t) for s, t in trimmed if t]
+                out.append(ch)
+                width += ch_width
+            if out:
+                trimmed.append((style, "".join(out)))
+        return [(s, t) for s, t in trimmed if t]
 
     @staticmethod
     def _get_tui_terminal_width(default: tuple[int, int] = (80, 24)) -> int:
@@ -4050,14 +4151,20 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
             percent_label = f"{percent}%" if percent is not None else "--"
             duration_label = snapshot["duration"]
 
+            status_label = snapshot.get("status_label") or ""
+            session_title = snapshot.get("session_title") or ""
+            model_label = snapshot.get("model_status_label") or snapshot["model_short"]
+            head_parts = [part for part in (status_label, session_title, model_label) if part]
+            head = f"⚕ {' │ '.join(head_parts)}" if head_parts else "⚕ Hermes"
+
             yolo_active = self._is_session_yolo_active()
             if width < 52:
-                text = f"⚕ {snapshot['model_short']} · {duration_label}"
+                text = f"{head} · {duration_label}"
                 if yolo_active:
                     text += " · ⚠ YOLO"
                 return self._trim_status_bar_text(text, width)
             if width < 76:
-                parts = [f"⚕ {snapshot['model_short']}", percent_label]
+                parts = [head, percent_label]
                 compressions = snapshot.get("compressions", 0)
                 if compressions:
                     parts.append(f"🗜️ {compressions}")
@@ -4080,7 +4187,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                 context_label = "ctx --"
 
             compressions = snapshot.get("compressions", 0)
-            parts = [f"⚕ {snapshot['model_short']}", context_label, percent_label]
+            parts = [head, context_label, percent_label]
             if compressions:
                 parts.append(f"🗜️ {compressions}")
             bg_count = snapshot.get("active_background_tasks", 0)
@@ -4112,11 +4219,27 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
             width = self._get_tui_terminal_width()
             duration_label = snapshot["duration"]
             yolo_active = self._is_session_yolo_active()
+            status_label = snapshot.get("status_label") or ""
+            session_title = snapshot.get("session_title") or ""
+            model_short = snapshot.get("model_short") or "unknown"
+            reasoning_effort = snapshot.get("reasoning_effort") or ""
+
+            def identity_fragments():
+                identity = [("class:status-bar", " ⚕ ")]
+                if status_label:
+                    identity.append(("class:status-bar-strong", status_label))
+                    identity.append(("class:status-bar-dim", " │ "))
+                if session_title:
+                    identity.append(("class:status-bar-dim", session_title))
+                    identity.append(("class:status-bar-dim", " │ "))
+                identity.append(("class:status-bar-strong", model_short))
+                if reasoning_effort:
+                    identity.append(("class:status-bar-dim", " "))
+                    identity.append((self._status_bar_reasoning_style(reasoning_effort), reasoning_effort))
+                return identity
 
             if width < 52:
-                frags = [
-                    ("class:status-bar", " ⚕ "),
-                    ("class:status-bar-strong", snapshot["model_short"]),
+                frags = identity_fragments() + [
                     ("class:status-bar-dim", " · "),
                     ("class:status-bar-dim", duration_label),
                 ]
@@ -4131,9 +4254,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                     compressions = snapshot.get("compressions", 0)
                     bg_count = snapshot.get("active_background_tasks", 0)
                     bg_proc_count = snapshot.get("active_background_processes", 0)
-                    frags = [
-                        ("class:status-bar", " ⚕ "),
-                        ("class:status-bar-strong", snapshot["model_short"]),
+                    frags = identity_fragments() + [
                         ("class:status-bar-dim", " · "),
                         (self._status_bar_context_style(percent), percent_label),
                     ]
@@ -4166,9 +4287,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                     compressions = snapshot.get("compressions", 0)
                     bg_count = snapshot.get("active_background_tasks", 0)
                     bg_proc_count = snapshot.get("active_background_processes", 0)
-                    frags = [
-                        ("class:status-bar", " ⚕ "),
-                        ("class:status-bar-strong", snapshot["model_short"]),
+                    frags = identity_fragments() + [
                         ("class:status-bar-dim", " │ "),
                         ("class:status-bar-dim", context_label),
                         ("class:status-bar-dim", " │ "),
@@ -4201,9 +4320,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
 
             total_width = sum(self._status_bar_display_width(text) for _, text in frags)
             if total_width > width:
-                plain_text = "".join(text for _, text in frags)
-                trimmed = self._trim_status_bar_text(plain_text, width)
-                return [("class:status-bar", trimmed)]
+                return self._trim_status_bar_fragments(frags, width)
             return frags
         except Exception:
             return [("class:status-bar", f" {self._build_status_bar_text()} ")]
