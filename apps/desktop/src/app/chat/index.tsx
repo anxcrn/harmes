@@ -53,6 +53,7 @@ import { droppedFileInlineRef, type SessionDragPayload, sessionInlineRef } from 
 import type { ChatBarState } from './composer/types'
 import type { DroppedFile } from './hooks/use-composer-actions'
 import { useFileDropZone } from './hooks/use-file-drop-zone'
+import { AgentRunInspector } from './right-rail/agent-run-inspector'
 import { SessionActionsMenu } from './sidebar/session-actions-menu'
 import { lastVisibleMessageIsUser, threadLoadingState } from './thread-loading'
 
@@ -345,45 +346,59 @@ export function ChatView({
         {...dropHandlers}
       >
         <AssistantRuntimeProvider runtime={runtime}>
-          <Thread
-            clampToComposer={showChatBar}
-            cwd={currentCwd}
-            gateway={gateway}
-            intro={showIntro ? { personality: introPersonality, seed: introSeed } : undefined}
-            loading={threadLoading}
-            onBranchInNewChat={onBranchInNewChat}
-            onCancel={onCancel}
-            sessionId={activeSessionId}
-            sessionKey={threadKey}
-          />
-          {showChatBar && (
-            <Suspense fallback={<ChatBarFallback />}>
-              <ChatBar
-                busy={busy}
+          <div className="flex h-full min-w-0">
+            <div className="relative min-w-0 flex-1">
+              <Thread
+                clampToComposer={showChatBar}
                 cwd={currentCwd}
-                disabled={!gatewayOpen}
-                focusKey={activeSessionId}
                 gateway={gateway}
-                maxRecordingSeconds={maxVoiceRecordingSeconds}
-                onAddContextRef={onAddContextRef}
-                onAddUrl={onAddUrl}
-                onAttachDroppedItems={onAttachDroppedItems}
-                onAttachImageBlob={onAttachImageBlob}
+                intro={showIntro ? { personality: introPersonality, seed: introSeed } : undefined}
+                loading={threadLoading}
+                onBranchInNewChat={onBranchInNewChat}
                 onCancel={onCancel}
-                onPasteClipboardImage={onPasteClipboardImage}
-                onPickFiles={onPickFiles}
-                onPickFolders={onPickFolders}
-                onPickImages={onPickImages}
-                onRemoveAttachment={onRemoveAttachment}
-                onSteer={onSteer}
-                onSubmit={onSubmit}
-                onTranscribeAudio={onTranscribeAudio}
-                queueSessionKey={selectedSessionId || activeSessionId}
                 sessionId={activeSessionId}
-                state={chatBarState}
+                sessionKey={threadKey}
               />
-            </Suspense>
-          )}
+              {showChatBar && (
+                <Suspense fallback={<ChatBarFallback />}>
+                  <ChatBar
+                    busy={busy}
+                    cwd={currentCwd}
+                    disabled={!gatewayOpen}
+                    focusKey={activeSessionId}
+                    gateway={gateway}
+                    maxRecordingSeconds={maxVoiceRecordingSeconds}
+                    onAddContextRef={onAddContextRef}
+                    onAddUrl={onAddUrl}
+                    onAttachDroppedItems={onAttachDroppedItems}
+                    onAttachImageBlob={onAttachImageBlob}
+                    onCancel={onCancel}
+                    onPasteClipboardImage={onPasteClipboardImage}
+                    onPickFiles={onPickFiles}
+                    onPickFolders={onPickFolders}
+                    onPickImages={onPickImages}
+                    onRemoveAttachment={onRemoveAttachment}
+                    onSteer={onSteer}
+                    onSubmit={onSubmit}
+                    onTranscribeAudio={onTranscribeAudio}
+                    queueSessionKey={selectedSessionId || activeSessionId}
+                    sessionId={activeSessionId}
+                    state={chatBarState}
+                  />
+                </Suspense>
+              )}
+            </div>
+            <AgentRunInspector
+              awaitingResponse={awaitingResponse}
+              busy={busy}
+              gatewayOpen={gatewayOpen}
+              gatewayState={gatewayState}
+              messageCount={messages.filter(message => !message.hidden).length}
+              model={currentModel}
+              provider={currentProvider}
+              sessionId={activeSessionId}
+            />
+          </div>
         </AssistantRuntimeProvider>
         <ChatDropOverlay kind={dragKind} />
         <ChatSwapOverlay profile={gatewaySwapTarget} />
