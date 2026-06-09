@@ -15,6 +15,7 @@ from tools.process_registry import (
     ProcessSession,
     FINISHED_TTL_SECONDS,
     MAX_PROCESSES,
+    _store_process_output,
 )
 
 
@@ -63,6 +64,11 @@ def _wait_until(predicate, timeout: float = 5.0, interval: float = 0.05) -> bool
     return False
 
 
+def _hubspot_private_app_token() -> str:
+    """Build a HubSpot-shaped token without a scanner-triggering literal."""
+    return "pat-" + "na1-" + "aaaaaaaa-bbbb-cccc-dddd-" + "eeeeeeeeeeee"
+
+
 # =========================================================================
 # Get / Poll
 # =========================================================================
@@ -99,6 +105,80 @@ class TestGetAndPoll:
         result = registry.poll(s.id)
         assert result["status"] == "exited"
         assert result["exit_code"] == 0
+
+    def test_process_outputs_redact_bare_secret_env_values(self, monkeypatch, registry):
+        monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+        secret = _hubspot_private_app_token()
+        monkeypatch.setenv("HUBSPOT_SERVICE_KEY", secret)
+        s = _make_session(
+            exited=True,
+            exit_code=0,
+            output=f"poll={secret}\nlog={secret}\nwait={secret}",
+        )
+        registry._finished[s.id] = s
+
+        poll = registry.poll(s.id)
+        log = registry.read_log(s.id)
+        wait = registry.wait(s.id, timeout=1)
+        listing = registry.list_sessions()
+
+        for output in (
+            poll["output_preview"],
+            log["output"],
+            wait["output"],
+            listing[0]["output_preview"],
+        ):
+            assert secret not in output
+            assert "pat-na...eeee" in output
+
+    def test_process_output_redaction_handles_secret_split_across_chunks(self, monkeypatch, registry):
+        monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+        secret = _hubspot_private_app_token()
+        monkeypatch.setenv("HUBSPOT_SERVICE_KEY", secret)
+        s = _make_session(exited=True, exit_code=0, output="")
+
+        _store_process_output(s, "chunk1=" + secret[:24], append=True)
+        _store_process_output(s, secret[24:] + "\n", append=True)
+        registry._finished[s.id] = s
+
+        # The internal buffer stays raw so redaction can see secrets that span
+        # reader chunks; every user-visible surface must still be redacted.
+        assert secret in s.output_buffer
+        poll = registry.poll(s.id)
+        log = registry.read_log(s.id)
+        wait = registry.wait(s.id, timeout=1)
+
+        for output in (poll["output_preview"], log["output"], wait["output"]):
+            assert secret not in output
+            assert "eeeeeeeeeeee" not in output
+            assert "pat-na...eeee" in output
+
+    def test_watch_notification_redacts_bare_secret_env_values(self, monkeypatch, registry):
+        monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+        secret = _hubspot_private_app_token()
+        monkeypatch.setenv("HUBSPOT_SERVICE_KEY", secret)
+        s = _make_session(output="")
+        s.watch_patterns = ["SECRET_READY"]
+
+        registry._check_watch_patterns(s, f"SECRET_READY {secret}\n")
+        evt = registry.completion_queue.get_nowait()
+
+        assert secret not in evt["output"]
+        assert "pat-na...eeee" in evt["output"]
+
+    def test_completion_notification_redacts_bare_secret_env_values(self, monkeypatch, registry):
+        monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+        secret = _hubspot_private_app_token()
+        monkeypatch.setenv("HUBSPOT_SERVICE_KEY", secret)
+        s = _make_session(output=f"finished with {secret}", exited=True, exit_code=0)
+        s.notify_on_complete = True
+        registry._running[s.id] = s
+
+        registry._move_to_finished(s)
+        evt = registry.completion_queue.get_nowait()
+
+        assert secret not in evt["output"]
+        assert "pat-na...eeee" in evt["output"]
 
 
 # =========================================================================

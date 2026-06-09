@@ -104,13 +104,17 @@ _PREFIX_PATTERNS = [
     r"mem0_[A-Za-z0-9]{10,}",           # Mem0 Platform API key
     r"brv_[A-Za-z0-9]{10,}",            # ByteRover API key
     r"xai-[A-Za-z0-9]{30,}",            # xAI (Grok) API key
+    r"pat-na1-[A-Za-z0-9-]{10,}",       # HubSpot private app token
 ]
 
-# ENV assignment patterns: KEY=value where KEY contains a secret-like name
-_SECRET_ENV_NAMES = r"(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)"
+# ENV assignment patterns: KEY=value where KEY contains a secret-like name.
+# Include SERVICE_KEY because several providers (e.g. HubSpot) name API tokens
+# that way; without it, `env | grep HUBSPOT` leaks the full value.
+_SECRET_ENV_NAMES = r"(?:API_?KEY|SERVICE_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)"
 _ENV_ASSIGN_RE = re.compile(
     rf"([A-Z0-9_]{{0,50}}{_SECRET_ENV_NAMES}[A-Z0-9_]{{0,50}})\s*=\s*(['\"]?)(\S+)\2",
 )
+_SECRET_ENV_NAME_RE = re.compile(rf"(?:^|_){_SECRET_ENV_NAMES}(?:_|$)")
 
 # JSON field patterns: "apiKey": "value", "token": "value", etc.
 _JSON_KEY_NAMES = r"(?:api_?[Kk]ey|token|secret|password|access_token|refresh_token|auth_token|bearer|secret_value|raw_secret|secret_input|key_material)"
@@ -323,6 +327,30 @@ def _redact_form_body(text: str) -> str:
     return _redact_query_string(text.strip())
 
 
+def _redact_sensitive_env_values(text: str) -> str:
+    """Redact exact values from sensitive environment variables.
+
+    This catches the terminal-output shape from issue #43025: commands like
+    ``echo $HUBSPOT_SERVICE_KEY`` emit only the value, so the usual KEY=value
+    redactor has no variable name to match.
+    """
+    if not text:
+        return text
+
+    values = []
+    for name, value in os.environ.items():
+        if not value or len(value) < 12:
+            continue
+        if not _SECRET_ENV_NAME_RE.search(name):
+            continue
+        if value in text:
+            values.append(value)
+
+    for value in sorted(set(values), key=len, reverse=True):
+        text = text.replace(value, _mask_token(value))
+    return text
+
+
 def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = False) -> str:
     """Apply all redaction patterns to a block of text.
 
@@ -353,6 +381,8 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
         return text
     if not (force or _REDACT_ENABLED):
         return text
+
+    text = _redact_sensitive_env_values(text)
 
     # Known prefixes (sk-, ghp_, etc.) — gate on substring presence
     if _has_known_prefix_substring(text):
