@@ -2813,15 +2813,23 @@ class MatrixAdapter(BasePlatformAdapter):
             md = _md.Markdown(
                 extensions=["fenced_code", "tables", "nl2br", "sane_lists"],
             )
+            # Neutralize attacker-/model-controlled raw HTML so it cannot inject
+            # active content into the Matrix ``formatted_body`` (issue #42667).
+            # Block-level raw HTML is dropped by the ``html_block`` preprocessor;
+            # inline raw HTML (``<img onerror=...>``, ``<script>``, ...) by the
+            # ``html`` inline pattern. Deregistering both makes the library
+            # escape raw HTML as text, matching ``_markdown_to_html_fallback``.
             if "html_block" in md.preprocessors:
                 md.preprocessors.deregister("html_block")
+            if "html" in md.inlinePatterns:
+                md.inlinePatterns.deregister("html")
 
             html = md.convert(text)
             md.reset()
 
             if html.count("<p>") == 1:
                 html = html.replace("<p>", "").replace("</p>", "")
-            return html
+            return self._sanitize_matrix_html(html)
         except ImportError:
             pass
 
@@ -2839,6 +2847,29 @@ class MatrixAdapter(BasePlatformAdapter):
         if scheme in {"javascript", "data", "vbscript"}:
             return ""
         return stripped.replace('"', "&quot;")
+
+    @staticmethod
+    def _sanitize_matrix_html(html: str) -> str:
+        """Blank dangerous URL schemes from ``href``/``src`` in rendered HTML.
+
+        Defense-in-depth for the ``markdown``-library path (issue #42667): even
+        after raw HTML is neutralized, a Markdown link/image such as
+        ``[x](javascript:alert(1))`` still renders to
+        ``<a href="javascript:alert(1)">``. Run every ``href``/``src`` value
+        through :meth:`_sanitize_link_url` so disallowed schemes
+        (``javascript``/``data``/``vbscript``) are stripped, matching the
+        fallback renderer's guarantees.
+        """
+        def _attr(match: "re.Match[str]") -> str:
+            name, quote, url = match.group(1), match.group(2), match.group(3)
+            return f"{name}={quote}{MatrixAdapter._sanitize_link_url(url)}{quote}"
+
+        return re.sub(
+            r'\b(href|src)\s*=\s*(["\'])(.*?)\2',
+            _attr,
+            html,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
 
     @staticmethod
     def _markdown_to_html_fallback(text: str) -> str:
