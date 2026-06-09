@@ -161,6 +161,41 @@ def test_poll_for_token_propagates_access_denied(
         photon_auth.poll_for_token(code, interval=0, timeout=2)
 
 
+def test_create_project_unwraps_success_data(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Photon may wrap project credentials under a top-level data object."""
+    captured: Dict[str, Any] = {}
+
+    def fake_post(
+        url: str,
+        *,
+        json: Dict[str, Any],
+        headers: Dict[str, str],
+        timeout: float,
+    ) -> _FakeResponse:
+        captured["url"] = url
+        captured["body"] = json
+        captured["headers"] = headers
+        return _FakeResponse(json_body={
+            "succeed": True,
+            "data": {
+                "id": "dashboard-project-id",
+                "spectrumProjectId": "spectrum-project-id",
+                "projectSecret": "project-secret",
+            },
+        })
+
+    monkeypatch.setattr(photon_auth.httpx, "post", fake_post)
+
+    data = photon_auth.create_project("dashboard-token", name="Hermes Agent")
+
+    assert data["spectrumProjectId"] == "spectrum-project-id"
+    assert data["projectSecret"] == "project-secret"
+    assert data["id"] == "dashboard-project-id"
+    assert captured["body"]["spectrum"] is True
+    assert captured["body"]["platforms"] == ["imessage"]
+    assert captured["headers"]["Authorization"] == "Bearer dashboard-token"
+
+
 def test_create_user_rejects_invalid_phone() -> None:
     with pytest.raises(ValueError, match="E.164"):
         photon_auth.create_user(
