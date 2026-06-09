@@ -5299,6 +5299,9 @@ def _find_stale_dashboard_pids(
     it.  This helper is just the detection step; see
     ``_kill_stale_dashboard_processes`` for the kill.
 
+    On POSIX hosts the scan is scoped to the current UID so one user's update
+    never tries to stop another user's dashboard on shared machines.
+
     *exclude_pids* is an optional set of PIDs that must never be returned.
     This is used by the Hermes Desktop Electron app to protect its own
     backend child process: when the desktop spawns ``hermes dashboard`` as
@@ -5360,24 +5363,28 @@ def _find_stale_dashboard_pids(
             # greedy regex matching unrelated cmdlines that merely contain
             # both words (e.g. a chat session discussing "dashboard").
             result = subprocess.run(
-                ["ps", "-A", "-o", "pid=,command="],
+                ["ps", "-A", "-o", "uid=,pid=,command="],
                 capture_output=True,
                 text=True,
                 timeout=10,
             )
             if result.returncode == 0:
+                current_uid = os.getuid()
                 for line in getattr(result, "stdout", "").split("\n"):
                     stripped = line.strip()
                     if not stripped or "grep" in stripped:
                         continue
-                    parts = stripped.split(None, 1)
-                    if len(parts) != 2:
+                    parts = stripped.split(None, 2)
+                    if len(parts) != 3:
                         continue
                     try:
-                        pid = int(parts[0])
+                        uid = int(parts[0])
+                        pid = int(parts[1])
                     except ValueError:
                         continue
-                    command = parts[1]
+                    if uid != current_uid:
+                        continue
+                    command = parts[2]
                     if any(p in command for p in patterns) and pid != self_pid:
                         dashboard_pids.append(pid)
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
