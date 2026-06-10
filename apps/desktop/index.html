@@ -9,6 +9,67 @@
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <link rel="shortcut icon" href="/apple-touch-icon.png" />
     <title>Hermes</title>
+    <script>
+      ;(function () {
+        try {
+          var MODE_KEY = 'hermes-desktop-mode-v1'
+          var PROFILE_MODES_KEY = 'hermes-desktop-profile-modes-v1'
+          var LAST_PROFILE_KEY = 'hermes-desktop-active-profile-v1'
+
+          function stored(key) {
+            try {
+              return localStorage.getItem(key)
+            } catch {
+              return null
+            }
+          }
+
+          function storedRecord(key) {
+            try {
+              var raw = localStorage.getItem(key)
+              if (!raw) return {}
+              var parsed = JSON.parse(raw)
+              return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+            } catch {
+              return {}
+            }
+          }
+
+          function normalizeProfileKey(value) {
+            var trimmed = String(value || '').trim()
+            return trimmed || 'default'
+          }
+
+          function normalizeMode(value) {
+            return value === 'light' || value === 'dark' || value === 'system' ? value : 'light'
+          }
+
+          function resolveMode(mode) {
+            if (mode === 'system') {
+              return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+                ? 'dark'
+                : 'light'
+            }
+
+            return mode
+          }
+
+          var profile = normalizeProfileKey(stored(LAST_PROFILE_KEY))
+          var profileModes = storedRecord(PROFILE_MODES_KEY)
+          var mode = normalizeMode(
+            profile === 'default' ? stored(MODE_KEY) : profileModes[profile] || stored(MODE_KEY)
+          )
+          var resolved = resolveMode(mode)
+          var root = document.documentElement
+
+          root.classList.toggle('dark', resolved === 'dark')
+          root.style.colorScheme = resolved
+          root.dataset.hermesMode = resolved
+        } catch {
+          // Boot paint is best-effort; ThemeProvider re-applies on mount.
+        }
+      })()
+    </script>
   </head>
   <body>
     <div id="root" class="scrollbar-dt"></div>
