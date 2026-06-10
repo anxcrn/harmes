@@ -156,6 +156,10 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
     'view.showTerminal': () => setTerminalTakeover(!$terminalTakeover.get()),
     'view.flipPanes': togglePanesFlipped,
 
+    // Bridged to the composer-mounted voice hook, which owns the enabled
+    // state (same cross-scope pattern as session.new).
+    'voice.toggleRecord': () => window.dispatchEvent(new CustomEvent('hermes:voice-toggle-record')),
+
     'appearance.toggleMode': () => setMode(resolvedMode === 'dark' ? 'light' : 'dark'),
 
     'profile.default': switchToDefaultProfile,
