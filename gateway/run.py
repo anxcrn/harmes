@@ -15453,6 +15453,7 @@ def _start_cron_ticker(stop_event: threading.Event, adapters=None, loop=None, in
     CHANNEL_DIR_EVERY = 5    # ticks — every 5 minutes
     PASTE_SWEEP_EVERY = 60   # ticks — once per hour
     CURATOR_EVERY = 60       # ticks — poll hourly (inner gate handles the real cadence)
+    AUTO_BACKUP_EVERY = 60   # ticks — poll hourly (inner gate handles the real cadence)
 
     logger.info("Cron ticker started (interval=%ds)", interval)
     tick_count = 0
@@ -15521,6 +15522,20 @@ def _start_cron_ticker(stop_event: threading.Event, adapters=None, loop=None, in
                 )
             except Exception as e:
                 logger.debug("Curator tick error: %s", e)
+
+        # Scheduled auto-backup (#12238) — piggy-back on the cron ticker so
+        # long-running gateways get periodic snapshots without a user-created
+        # cron job. maybe_create_auto_backup() is internally gated by the
+        # backup config block (off by default; cadence from backup.schedule),
+        # so AUTO_BACKUP_EVERY is just the poll rate.
+        if tick_count % AUTO_BACKUP_EVERY == 0:
+            try:
+                from hermes_cli.backup import maybe_create_auto_backup
+                created = maybe_create_auto_backup()
+                if created:
+                    logger.info("Auto-backup created: %s", created)
+            except Exception as e:
+                logger.debug("Auto-backup tick error: %s", e)
 
         stop_event.wait(timeout=interval)
     logger.info("Cron ticker stopped")
