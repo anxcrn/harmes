@@ -264,7 +264,11 @@ class WhatsAppAdapter(BasePlatformAdapter):
         self._dm_policy = str(config.extra.get("dm_policy") or os.getenv("WHATSAPP_DM_POLICY", "open")).strip().lower()
         self._allow_from = self._coerce_allow_list(config.extra.get("allow_from") or config.extra.get("allowFrom"))
         self._group_policy = str(config.extra.get("group_policy") or os.getenv("WHATSAPP_GROUP_POLICY", "open")).strip().lower()
-        self._group_allow_from = self._coerce_allow_list(config.extra.get("group_allow_from") or config.extra.get("groupAllowFrom"))
+        self._group_allow_from = self._coerce_allow_list(
+            config.extra.get("group_allow_from")
+            or config.extra.get("groupAllowFrom")
+            or os.getenv("WHATSAPP_GROUP_ALLOWED_USERS")
+        )
         self._mention_patterns = self._compile_mention_patterns()
         self._message_queue: asyncio.Queue = asyncio.Queue()
         self._bridge_log_fh = None
@@ -399,7 +403,20 @@ class WhatsAppAdapter(BasePlatformAdapter):
         if self._group_policy == "disabled":
             return False
         if self._group_policy == "allowlist":
-            return chat_id in self._group_allow_from
+            normalized = str(chat_id or "").strip()
+            if "*" in self._group_allow_from:
+                return True
+            if normalized in self._group_allow_from:
+                return True
+            if normalized.endswith("@g.us") and normalized[:-5] in self._group_allow_from:
+                return True
+            if (
+                normalized
+                and not normalized.endswith("@g.us")
+                and f"{normalized}@g.us" in self._group_allow_from
+            ):
+                return True
+            return False
         # "open" — all groups allowed
         return True
 
@@ -659,6 +676,10 @@ class WhatsAppAdapter(BasePlatformAdapter):
             bridge_env = os.environ.copy()
             if self._reply_prefix is not None:
                 bridge_env["WHATSAPP_REPLY_PREFIX"] = self._reply_prefix
+            bridge_env["WHATSAPP_GROUP_POLICY"] = getattr(self, "_group_policy", "open")
+            bridge_env["WHATSAPP_GROUP_ALLOWED_USERS"] = ",".join(
+                sorted(getattr(self, "_group_allow_from", set()))
+            )
 
             self._bridge_process = subprocess.Popen(
                 [
