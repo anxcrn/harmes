@@ -366,12 +366,22 @@ class PlatformConfig:
         if _grn is None:
             _grn = data.get("extra", {}).get("gateway_restart_notification")
 
+        # Normalize legacy boolean reply_to_mode values:
+        #   False -> "off"  (user meant "no replies")
+        #   True  -> "first" (user meant "default on")
+        # String values ("off", "first", "all") pass through unchanged.
+        _rtm_raw = data.get("reply_to_mode", "first")
+        if isinstance(_rtm_raw, bool):
+            _rtm = "off" if not _rtm_raw else "first"
+        else:
+            _rtm = _rtm_raw
+
         return cls(
             enabled=_coerce_bool(data.get("enabled"), False),
             token=data.get("token"),
             api_key=data.get("api_key"),
             home_channel=home_channel,
-            reply_to_mode=data.get("reply_to_mode", "first"),
+            reply_to_mode=_rtm,
             gateway_restart_notification=_coerce_bool(_grn, True),
             extra=data.get("extra", {}),
         )
