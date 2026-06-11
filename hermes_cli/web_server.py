@@ -112,9 +112,10 @@ def _start_desktop_cron_ticker(stop_event: "threading.Event", interval: int = 60
     a user creates in the app would never fire. We run a minimal ticker here
     (no live adapters; delivery falls back to the per-platform send path).
 
-    Cross-process safe: ``cron.scheduler.tick`` takes the ``cron/.tick.lock``
-    file lock, so this never double-fires alongside a real gateway on the same
-    HERMES_HOME — whichever process grabs the lock first wins the tick.
+    The shared ``cron/.tick.lock`` only guarantees at-most-once execution; it
+    does not guarantee that the correct process ancestry runs the job. The
+    desktop ticker therefore opts into scheduler-level gateway-owner deferral
+    so a live same-profile gateway keeps execution ownership.
     """
     from cron.scheduler import tick as cron_tick
 
@@ -122,7 +123,7 @@ def _start_desktop_cron_ticker(stop_event: "threading.Event", interval: int = 60
     # Tick once up front (catches jobs due at launch), then on the interval.
     while not stop_event.is_set():
         try:
-            cron_tick(verbose=False, sync=False)
+            cron_tick(verbose=False, sync=False, defer_to_gateway_owner=True)
         except Exception as e:
             _log.debug("Desktop cron tick error: %s", e)
         stop_event.wait(interval)
@@ -133,9 +134,9 @@ async def _lifespan(app: "FastAPI"):
     app.state.event_channels = {}  # dict[str, set]
     app.state.event_lock = asyncio.Lock()
 
-    # Desktop-spawned backends (HERMES_DESKTOP=1) fire cron jobs themselves,
-    # since the app has no gateway running the scheduler. Server `hermes
-    # dashboard` is unaffected — it relies on its own gateway.
+    # Desktop-spawned backends (HERMES_DESKTOP=1) keep a minimal ticker alive
+    # so jobs still run when no same-profile gateway exists. The ticker opts
+    # into scheduler-level gateway-owner deferral on each tick.
     cron_stop: "threading.Event | None" = None
     cron_thread: "threading.Thread | None" = None
     if os.getenv("HERMES_DESKTOP") == "1":
