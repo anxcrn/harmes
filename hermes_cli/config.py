@@ -1639,7 +1639,7 @@ DEFAULT_CONFIG = {
     
     "stt": {
         "enabled": True,
-        "provider": "local",  # "local" (free, faster-whisper) | "groq" | "openai" (Whisper API) | "mistral" (Voxtral Transcribe) | "elevenlabs" (Scribe)
+        "provider": "local",  # "local" (free, faster-whisper) | "groq" | "openai" (Whisper API) | "mistral" (Voxtral Transcribe) | "xai" | "elevenlabs"
         "local": {
             "model": "base",  # tiny, base, small, medium, large-v3
             "language": "",  # auto-detect by default; set to "en", "es", "fr", etc. to force
@@ -1651,10 +1651,13 @@ DEFAULT_CONFIG = {
             "model": "voxtral-mini-latest",  # voxtral-mini-latest, voxtral-mini-2602
         },
         "elevenlabs": {
-            "model_id": "scribe_v2",  # scribe_v2, scribe_v1
+            "model_id": "scribe_v2",  # scribe_v2, scribe_v1, scribe_v1_experimental
             "language_code": "",  # auto-detect by default; set to "eng", "spa", "fra", etc. to force
             "tag_audio_events": False,
             "diarize": False,
+            "timestamps_granularity": "",  # "", "none", "word", "character"
+            # Additional API keys for quota fallback are read from
+            # ELEVENLABS_API_KEY_2, ELEVENLABS_API_KEY_3, ... in ~/.hermes/.env.
         },
     },
 
