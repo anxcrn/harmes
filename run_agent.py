@@ -2908,6 +2908,21 @@ class AIAgent:
         NOT called per-turn — only at CLI exit, /reset, gateway
         session expiry, etc.
         """
+        if getattr(self, "_memory_review_on_session_end", False):
+            try:
+                from agent.background_review import spawn_background_review_thread
+                _target, _ = spawn_background_review_thread(
+                    self,
+                    list(messages or []),
+                    review_memory=True,
+                )
+                _t = threading.Thread(target=_target, daemon=True, name="bg-review-session-end")
+                _t.start()
+                # Give the review up to 10s to complete; daemon=True ensures
+                # the process exits cleanly if the thread outlasts the join.
+                _t.join(timeout=10)
+            except Exception:
+                pass
         if self._memory_manager:
             try:
                 self._memory_manager.on_session_end(messages or [])
