@@ -2845,6 +2845,316 @@ class GatewaySlashCommandsMixin:
             return t("gateway.resume.resumed_one", title=title, count=msg_count)
         return t("gateway.resume.resumed_many", title=title, count=msg_count)
 
+    async def _handle_visible_fork_command(self, event: MessageEvent) -> str:
+        """Handle /visible-fork <name> — fork into a new visible platform thread.
+
+        Unlike /branch, this keeps the current thread bound to the original
+        session and binds the newly-created thread to the child session inside
+        the live SessionStore.  That in-process bind is the continuity-critical
+        part: external JSON/DB patching alone can be overwritten by the running
+        gateway's in-memory session cache.
+        """
+        import uuid as _uuid
+        from datetime import datetime as _dt
+        from gateway.session import SessionSource
+
+        if not self._session_db:
+            from hermes_state import format_session_db_unavailable
+            return format_session_db_unavailable(prefix=t("gateway.shared.session_db_unavailable_prefix"))
+
+        source = event.source
+        if source is None:
+            return "Visible fork failed: missing message source."
+
+        branch_title = event.get_command_args().strip()
+
+        if not source.thread_id:
+            return "Visible fork only works from an existing platform thread. Use /branch for internal session forks."
+
+        parent_chat_id = getattr(source, "parent_chat_id", None) or self._visible_fork_parent_chat_id(event)
+        if not parent_chat_id:
+            return "Visible fork failed: could not determine this thread's parent channel/forum."
+
+        adapter = self.adapters.get(source.platform)
+        if not adapter:
+            return f"Visible fork failed: platform {getattr(source.platform, 'value', source.platform)} is not active."
+
+        current_entry = self.session_store.get_or_create_session(source)
+        parent_session_id = current_entry.session_id
+        history = self.session_store.load_transcript(parent_session_id)
+        if not history:
+            return "No conversation to visible-fork — send a message first."
+
+        if not branch_title:
+            sess_db = getattr(self, "_session_db", None)
+            base_title = (
+                getattr(source, "chat_name", None)
+                or (sess_db.get_session_title(parent_session_id) if sess_db else None)
+                or "Visible Fork"
+            )
+            base_title = " ".join(str(base_title).split()).strip()
+            # Gateway display names may include breadcrumb-style labels such as
+            # "AI Hub / work / Source Lane".  The fork title should use the
+            # current visible lane name, not the whole breadcrumb.
+            if " / " in base_title:
+                base_title = base_title.rsplit(" / ", 1)[-1].strip()
+            base_title = base_title.strip(" -·—|/") or "Visible Fork"
+            suffix = " Fork"
+            if base_title.lower().endswith(" fork") or base_title.lower() == "fork":
+                branch_title = base_title[:80]
+            else:
+                branch_title = f"{base_title[:80 - len(suffix)].rstrip()}{suffix}"
+
+        create_thread = getattr(adapter, "create_handoff_thread", None)
+        if create_thread is None:
+            return "Visible fork failed: this platform adapter cannot create threads."
+        try:
+            new_thread_id = await create_thread(str(parent_chat_id), branch_title)
+        except Exception as exc:
+            logger.warning("Visible fork: thread creation failed: %s", exc, exc_info=True)
+            return f"Visible fork failed: could not create thread ({exc})."
+        if not new_thread_id:
+            return "Visible fork failed: platform did not create a new thread."
+        new_thread_id = str(new_thread_id)
+
+        now = _dt.now()
+        new_session_id = f"{now.strftime('%Y%m%d_%H%M%S')}_{_uuid.uuid4().hex[:6]}"
+        platform_name = source.platform.value if source.platform else "gateway"
+        try:
+            self._session_db.create_session(
+                session_id=new_session_id,
+                source=platform_name,
+                user_id=source.user_id,
+                model=(self.config.get("model", {}) or {}).get("default") if isinstance(self.config, dict) else None,
+                model_config={"_branched_from": parent_session_id, "_visible_fork_thread_id": new_thread_id},
+                parent_session_id=parent_session_id,
+            )
+        except Exception as exc:
+            logger.error("Visible fork: failed to create child session: %s", exc, exc_info=True)
+            return f"Visible fork failed: could not create child session ({exc}). New thread: <#{new_thread_id}>"
+
+        copied = 0
+        for msg in history:
+            try:
+                self._session_db.append_message(
+                    session_id=new_session_id,
+                    role=msg.get("role", "user"),
+                    content=msg.get("content"),
+                    tool_name=msg.get("tool_name") or msg.get("name"),
+                    tool_calls=msg.get("tool_calls"),
+                    tool_call_id=msg.get("tool_call_id"),
+                    finish_reason=msg.get("finish_reason"),
+                    reasoning=msg.get("reasoning"),
+                    reasoning_content=msg.get("reasoning_content"),
+                    reasoning_details=msg.get("reasoning_details"),
+                    codex_reasoning_items=msg.get("codex_reasoning_items"),
+                    codex_message_items=msg.get("codex_message_items"),
+                )
+                copied += 1
+            except Exception:
+                logger.debug("Visible fork: skipped one message during copy", exc_info=True)
+
+        try:
+            self._session_db.set_session_title(new_session_id, branch_title)
+        except Exception:
+            pass
+
+        fork_source = SessionSource(
+            platform=source.platform,
+            chat_id=new_thread_id,
+            chat_name=branch_title,
+            chat_type="thread",
+            user_id=source.user_id,
+            user_name=source.user_name,
+            thread_id=new_thread_id,
+            chat_topic=source.chat_topic,
+            user_id_alt=getattr(source, "user_id_alt", None),
+            guild_id=getattr(source, "guild_id", None),
+            parent_chat_id=str(parent_chat_id),
+        )
+        bound = self.session_store.bind_session(fork_source, new_session_id, display_name=branch_title)
+        fork_session_key = bound.session_key
+        self._clear_session_boundary_security_state(fork_session_key)
+        self._evict_cached_agent(fork_session_key)
+        self._release_running_agent_state(fork_session_key)
+
+        threads = getattr(adapter, "_threads", None)
+        mark = getattr(threads, "mark", None)
+        if mark:
+            try:
+                mark(new_thread_id)
+            except Exception:
+                pass
+
+        seed = (
+            f"⑂ Visible fork of <#{source.thread_id}>\n"
+            f"Parent session: `{parent_session_id}`\n"
+            f"Fork session: `{new_session_id}`\n"
+            f"Copied messages: {copied}\n\n"
+            "Continue here; the parent thread remains unchanged."
+        )
+        try:
+            send = getattr(adapter, "send", None)
+            if send is not None:
+                await send(chat_id=str(parent_chat_id), content=seed, metadata={"thread_id": new_thread_id})
+        except Exception:
+            logger.debug("Visible fork: seed send failed", exc_info=True)
+
+        try:
+            self._register_visible_fork_route_if_available(
+                source=source,
+                fork_source=fork_source,
+                title=branch_title,
+                parent_session_id=parent_session_id,
+                new_session_id=new_session_id,
+            )
+        except Exception:
+            logger.debug("Visible fork: optional route registration failed", exc_info=True)
+
+        return (
+            f"⑂ Visible fork created: <#{new_thread_id}> **{branch_title}**\n"
+            f"Original session: `{parent_session_id}`\n"
+            f"Fork session: `{new_session_id}`\n"
+            f"Copied messages: {copied}\n"
+            "The original thread remains on its original session."
+        )
+
+    def _visible_fork_parent_chat_id(self, event: MessageEvent) -> Optional[str]:
+        """Best-effort parent channel/forum id extraction from platform raw objects."""
+        raw = getattr(event, "raw_message", None)
+        channel = getattr(raw, "channel", None)
+        parent_id = getattr(channel, "parent_id", None)
+        if parent_id:
+            return str(parent_id)
+        parent = getattr(channel, "parent", None)
+        parent_id = getattr(parent, "id", None)
+        if parent_id:
+            return str(parent_id)
+        return None
+
+    def _register_visible_fork_route_if_available(
+        self,
+        *,
+        source: Any,
+        fork_source: Any,
+        title: str,
+        parent_session_id: str,
+        new_session_id: str,
+    ) -> None:
+        """Optional local PARA/Discord route registration for AI Hub installs.
+
+        Stock Hermes only needs SessionStore + SessionDB for continuity.  This
+        user's Discord/PARA setup also keeps auxiliary router/index files.  If
+        they exist, add non-destructive fork entries so #home routing and target
+        listings can discover the new thread.  Missing files are ignored so the
+        command remains portable.
+        """
+        import json
+        from hermes_constants import get_hermes_home
+
+        home = get_hermes_home()
+        platform_name = getattr(getattr(fork_source, "platform", None), "value", "discord")
+        if platform_name != "discord":
+            return
+        thread_id = str(getattr(fork_source, "thread_id", "") or "")
+        if not thread_id:
+            return
+        now = datetime.now().isoformat()
+        stable = new_session_id
+        parent_thread = str(getattr(source, "thread_id", "") or "")
+        parent_channel = str(getattr(fork_source, "parent_chat_id", "") or "")
+
+        def _load(path: Path, default: Any) -> Any:
+            if not path.exists():
+                return default
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                return default
+
+        def _save(path: Path, data: Any) -> None:
+            atomic_json_write(path, data)
+
+        routes_path = home / "discord_routes.json"
+        if routes_path.exists():
+            data = _load(routes_path, {"routes": {}})
+            data.setdefault("routes", {})[stable] = {
+                "stable_session_id": stable,
+                "current_hermes_session_id": new_session_id,
+                "discord_thread_id": thread_id,
+                "parent_thread_id": parent_thread,
+                "bucket": "4_ARCHIVES",
+                "status": "visible_fork",
+                "title": title,
+                "aliases": [title, stable],
+                "scope_note": "Visible fork created by Gateway /visible-fork; parent thread remains unchanged.",
+                "updated_at": now,
+            }
+            data["updated_at"] = now
+            _save(routes_path, data)
+
+        registry_path = home / "memory" / "para-session-map.json"
+        if registry_path.exists():
+            data = _load(registry_path, {"sessions": {}})
+            data.setdefault("sessions", {})[stable] = {
+                "stable_session_id": stable,
+                "current_hermes_session_id": new_session_id,
+                "display_name": title,
+                "current_bucket": "4_ARCHIVES",
+                "status": "visible_fork",
+                "aliases": [title, stable],
+                "parent_stable_session_id": parent_session_id,
+                "platform_routes": {"discord": {
+                    "thread_id": thread_id,
+                    "parent_channel_id": parent_channel,
+                    "title": title,
+                    "status": "visible_fork",
+                    "updated_at": now,
+                }},
+                "move_history": [{
+                    "action": "visible_fork",
+                    "at": now,
+                    "parent_session_id": parent_session_id,
+                    "parent_thread_id": parent_thread,
+                    "thread_id": thread_id,
+                }],
+                "updated_at": now,
+            }
+            data["updated_at"] = now
+            _save(registry_path, data)
+
+        router_path = home / "ai_hub_home_router.json"
+        if router_path.exists():
+            data = _load(router_path, {"routes": {}})
+            data.setdefault("routes", {})[title] = thread_id
+            data["routes"][stable] = thread_id
+            data["updated_at"] = now
+            _save(router_path, data)
+
+        threads_path = home / "discord_threads.json"
+        if threads_path.exists():
+            data = _load(threads_path, [])
+            if isinstance(data, list) and thread_id not in data:
+                data.append(thread_id)
+                _save(threads_path, data)
+
+        heads_path = home / "lane_heads.json"
+        if heads_path.exists():
+            data = _load(heads_path, {"version": 1, "lanes": {}})
+            data.setdefault("lanes", {})[stable] = {
+                "stable_session_id": stable,
+                "platform": "discord",
+                "thread_id": thread_id,
+                "discord_thread_id": thread_id,
+                "head_session_id": new_session_id,
+                "parent_stable_session_id": parent_session_id,
+                "status": "visible_fork",
+                "revision": 1,
+                "updated_at": now,
+                "reason": "gateway_visible_fork",
+            }
+            _save(heads_path, data)
+
     async def _handle_branch_command(self, event: MessageEvent) -> str:
         """Handle /branch [name] — fork the current session into a new independent copy.
 
