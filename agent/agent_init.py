@@ -1119,12 +1119,15 @@ def init_agent(
             if agent._memory_enabled or agent._user_profile_enabled:
                 from tools.memory_tool import MemoryStore
                 agent._memory_store = MemoryStore(
-                    memory_char_limit=mem_config.get("memory_char_limit", 2200),
-                    user_char_limit=mem_config.get("user_char_limit", 1375),
+                    memory_char_limit=int(mem_config.get("memory_char_limit", 2200)),
+                    user_char_limit=int(mem_config.get("user_char_limit", 1375)),
                 )
                 agent._memory_store.load_from_disk()
-        except Exception:
-            pass  # Memory is optional -- don't break agent init
+        except Exception as _memory_init_err:
+            logger.warning(
+                "memory subsystem disabled at init: %s (check memory.memory_char_limit / user_char_limit in config.yaml are numeric)",
+                _memory_init_err,
+            )
     
 
 
