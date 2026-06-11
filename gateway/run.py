@@ -5267,6 +5267,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # Evict any cached AIAgent for this session_key so the next dispatch
         # rebuilds it against the CLI session_id (mirrors /resume / /branch).
         self._evict_cached_agent(session_key)
+        if hasattr(self, "_session_codex_threads"):
+            self._session_codex_threads.pop(session_key, None)
 
         # Cancel any in-flight running-agent state for the destination key
         # so the synthetic turn isn't queued behind a stale running flag.
@@ -5415,6 +5417,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         # The session is ending — drop its codex thread mapping
                         # so a future session reusing this key starts a fresh
                         # codex thread instead of resuming the expired one.
+                        entry.codex_thread_id = None
                         self._session_codex_threads.pop(key, None)
                         # Mark as finalized and persist to disk so the flag
                         # survives gateway restarts.
@@ -7895,6 +7898,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     switched = self.session_store.switch_session(session_key, bound_session_id)
                     if switched is not None:
                         session_entry = switched
+                        if hasattr(self, "_session_codex_threads"):
+                            self._session_codex_threads.pop(session_key, None)
                 # If the stored binding pointed at a parent, rewrite it to the
                 # canonical descendant now that we've followed the chain.
                 if (
@@ -13961,9 +13966,25 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # like _pending_model_notes for runners built without full __init__.
             if session_key:
                 _codex_threads = getattr(self, "_session_codex_threads", None)
-                agent._codex_resume_thread_id = (
-                    _codex_threads.get(session_key) if _codex_threads else None
+                _codex_resume_thread_id = (
+                    _codex_threads.get(session_key)
+                    if isinstance(_codex_threads, dict)
+                    else None
                 )
+                if not _codex_resume_thread_id:
+                    try:
+                        _codex_resume_thread_id = self.session_store.get_codex_thread_id(
+                            session_key
+                        )
+                    except Exception:
+                        logger.debug(
+                            "Failed to load persisted codex thread id for %s",
+                            session_key,
+                            exc_info=True,
+                        )
+                    if _codex_resume_thread_id and isinstance(_codex_threads, dict):
+                        _codex_threads[session_key] = _codex_resume_thread_id
+                agent._codex_resume_thread_id = _codex_resume_thread_id
 
             # Credits / out-of-band notices (usage bands, depletion, restored).
             # Messaging has no persistent status bar, so each notice is a
@@ -14427,6 +14448,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 _codex_tid = result.get("codex_thread_id")
                 if _codex_tid and hasattr(self, "_session_codex_threads"):
                     self._session_codex_threads[session_key] = _codex_tid
+                    try:
+                        self.session_store.set_codex_thread_id(session_key, _codex_tid)
+                    except Exception:
+                        logger.debug(
+                            "Failed to persist codex thread id for %s",
+                            session_key,
+                            exc_info=True,
+                        )
 
             # Signal the stream consumer that the agent is done
             if _stream_consumer is not None:

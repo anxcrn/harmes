@@ -396,6 +396,34 @@ for that turn (a fresh thread) rather than failing. The mapping is dropped on
 explicit conversation boundaries (`/new`, auto-reset, session expiry), so a
 brand-new conversation always starts a brand-new Codex thread.
 
+### Operational runbook: gateway restart recovery
+
+Use this when a Discord, Telegram, or other gateway thread appears to forget
+Codex working context after the Hermes gateway restarts.
+
+1. Confirm the gateway lane. The log line for the inbound message includes the
+   stable `session_key`; Discord thread lanes look like
+   `agent:main:discord:thread:<chat-or-thread-id>:<thread-id>`.
+2. Inspect the persisted mapping on the gateway host:
+
+   ```bash
+   export HERMES_SESSION_KEY='agent:main:discord:thread:<chat-or-thread-id>:<thread-id>'
+   python -c 'import json, os; p=os.path.expanduser("~/.hermes/sessions/sessions.json"); print(json.load(open(p, encoding="utf-8")).get(os.environ["HERMES_SESSION_KEY"], {}).get("codex_thread_id"))'
+   ```
+
+   A live Codex runtime session should print the Codex thread id after a
+   successful turn. `None` means the session has not completed a Codex turn yet,
+   the runtime is not `codex_app_server`, or a true conversation boundary cleared
+   the mapping.
+3. Restart the gateway, then send one follow-up in the same platform thread. The
+   next turn should load this persisted id and call `thread/resume`. If resume
+   fails because the Codex rollout was deleted or the Codex build does not
+   support resume, Hermes logs the failure at debug level and falls back to a
+   fresh `thread/start` rather than dropping the user turn.
+4. Only conversation boundaries should clear the mapping: `/new`, auto-reset,
+   session expiry, and explicit lane re-binding such as a handoff or topic
+   switch. Idle agent-cache eviction must not clear it.
+
 ## Limitations
 
 This runtime is **opt-in beta**. Working as of Hermes Agent 2026.5 + Codex CLI 0.130.0:
