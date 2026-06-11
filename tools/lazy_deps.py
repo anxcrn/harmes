@@ -174,6 +174,17 @@ LAZY_DEPS: dict[str, tuple[str, ...]] = {
         "uvicorn[standard]==0.41.0",
         "starlette==1.0.1",  # CVE-2026-48710 (BadHost) — keep lazy-install in sync with pyproject [web]
     ),
+    # Encryption-at-rest (`hermes encrypt`). Split in two so credential-file
+    # encryption never depends on a SQLCipher wheel being available for the
+    # platform: `tool.encryption` covers the always-needed crypto, and
+    # `tool.encryption_db` is installed only when database encryption
+    # (`encrypt_databases`) is turned on.
+    "tool.encryption": (
+        "cryptography==46.0.7",
+        "argon2-cffi==25.1.0",
+        "keyring==25.6.0",
+    ),
+    "tool.encryption_db": ("sqlcipher3-wheels==0.5.7",),
     # Vision image-resize recovery (Pillow). Pillow is now a CORE dependency
     # (pyproject `dependencies`), so this entry is a belt-and-suspenders fallback
     # for stripped/source-build installs that somehow dropped it. The vision

@@ -1515,6 +1515,7 @@ AUTHOR_MAP = {
     "josephjohnson.joel@gmail.com": "JoelJJohnson",  # PR #39913 salvage (Windows ConPTY dashboard chat bridge)
     "andreas@schwarz-ketsch.de": "Nea74",  # PR #40022 co-author credit (same Windows ConPTY bridge design)
     "chanhokyim@gmail.com": "joel611",  # PR #33958 salvage (DISCORD_ALLOWED_ROLES role_authorized gateway flag)
+    "282868072+MAX007AI@users.noreply.github.com": "MAX007AI",  # PR #32783 (opt-in encryption-at-rest + credential hardening)
 }
 
 

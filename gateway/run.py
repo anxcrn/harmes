@@ -15783,6 +15783,27 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     from hermes_logging import setup_logging, _safe_stderr
     setup_logging(hermes_home=_hermes_home, mode="gateway")
 
+    # Credential-broker SIGHUP reload hook. Lets
+    # operators flip security.credential_broker.enabled in config.yaml and
+    # invalidate the broker cache with `kill -HUP <pid>` instead of a full
+    # gateway restart. POSIX-only — Windows path returns False silently.
+    # The function itself swallows any install error so a signal-handling
+    # quirk on the host never breaks startup.
+    try:
+        from agent.secret_broker import install_broker_signal_handler
+        if install_broker_signal_handler():
+            logger.info("SIGHUP reload handler installed (broker cache).")
+        else:
+            logger.info(
+                "SIGHUP reload handler not installed (Windows or unsupported); "
+                "restart the gateway to pick up broker config changes."
+            )
+    except Exception as exc:
+        logger.info(
+            "SIGHUP reload handler skipped: %s. "
+            "Restart the gateway to pick up broker config changes.", exc,
+        )
+
     # Optional stderr handler — level driven by -v/-q flags on the CLI.
     # verbosity=None (-q/--quiet): no stderr output
     # verbosity=0    (default):    WARNING and above

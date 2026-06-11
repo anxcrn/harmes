@@ -29,6 +29,46 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 logger = logging.getLogger(__name__)
 
+# ── Database encryption (opt-in) ───────────────────────────────────────────
+# When ``security.encryption.encrypt_databases`` is on, state.db / kanban.db
+# are SQLCipher-encrypted. SQLCipher is a drop-in for the sqlite3 DB-API, so
+# the module-level ``sqlite3`` name is rebound to ``sqlcipher3.dbapi2`` for the
+# whole process — every ``sqlite3.X`` below (connect, Row, OperationalError)
+# then consistently resolves to the keyed module. The choice is made once:
+# the encryption flag is stable for a process lifetime (toggling it is a
+# separate ``hermes encrypt`` CLI invocation).
+_DB_ENCRYPTED = False
+try:
+    from hermes_crypto import database_encryption_active as _hc_db_active
+
+    if _hc_db_active():
+        import sqlcipher3.dbapi2 as sqlite3  # noqa: F811 — keyed-DB drop-in
+
+        _DB_ENCRYPTED = True
+except ImportError:
+    # sqlcipher3 missing while encryption is on — SessionDB.__init__ will fail
+    # to open the encrypted file and surface a captured error via /resume.
+    logger.warning(
+        "Database encryption is enabled but the 'sqlcipher3' module is not "
+        "installed — run: pip install 'hermes-agent[encryption]'"
+    )
+except Exception:  # noqa: BLE001 — never let this break import of the DB layer
+    pass
+
+
+def _apply_db_key(conn) -> None:
+    """Issue ``PRAGMA key`` on a SQLCipher connection (no-op for plain sqlite3).
+
+    Must run before any other statement on the connection.
+    """
+    if not _DB_ENCRYPTED:
+        return
+    from hermes_crypto import get_data_key
+
+    hexkey = get_data_key().hex()
+    conn.execute(f"PRAGMA key = \"x'{hexkey}'\"")
+
+
 T = TypeVar("T")
 
 DEFAULT_DB_PATH = get_hermes_home() / "state.db"
@@ -319,6 +359,7 @@ def _db_opens_cleanly(db_path: Path) -> Optional[str]:
     ``sessions`` read.
     """
     conn = sqlite3.connect(str(db_path), isolation_level=None)
+    _apply_db_key(conn)  # key before any statement (no-op when encryption is off)
     try:
         conn.execute("PRAGMA journal_mode").fetchone()
         rows = conn.execute("PRAGMA integrity_check").fetchall()
@@ -372,6 +413,7 @@ def repair_state_db_schema(db_path: Path, *, backup: bool = True) -> Dict[str, A
     # ── Strategy 1: de-duplicate sqlite_master (keeps FTS index) ──
     try:
         conn = sqlite3.connect(str(db_path), isolation_level=None)
+        _apply_db_key(conn)  # key before any statement (no-op when encryption is off)
         try:
             conn.execute("PRAGMA writable_schema=ON")
             dupes = conn.execute(
@@ -402,6 +444,7 @@ def repair_state_db_schema(db_path: Path, *, backup: bool = True) -> Dict[str, A
     # ── Strategy 2: drop all FTS schema, VACUUM, rebuild on next open ──
     try:
         conn = sqlite3.connect(str(db_path), isolation_level=None)
+        _apply_db_key(conn)  # key before any statement (no-op when encryption is off)
         try:
             conn.execute("PRAGMA writable_schema=ON")
             conn.execute("DELETE FROM sqlite_master WHERE name LIKE 'messages_fts%'")
@@ -629,6 +672,9 @@ class SessionDB:
                     timeout=1.0,
                     isolation_level=None,
                 )
+                # Unlock the SQLCipher key before any other statement (no-op
+                # when database encryption is disabled).
+                _apply_db_key(self._conn)
                 self._conn.row_factory = sqlite3.Row
                 return
 
@@ -647,6 +693,9 @@ class SessionDB:
                     # transactions ourselves.
                     isolation_level=None,
                 )
+                # Unlock the SQLCipher key before any other statement (no-op
+                # when database encryption is disabled).
+                _apply_db_key(self._conn)
                 self._conn.row_factory = sqlite3.Row
                 apply_wal_with_fallback(self._conn, db_label="state.db")
                 self._conn.execute("PRAGMA foreign_keys=ON")
