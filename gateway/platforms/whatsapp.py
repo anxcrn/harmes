@@ -508,7 +508,15 @@ class WhatsAppAdapter(BasePlatformAdapter):
         # and channel/newsletter posts are unaddressable.
         def _is_unaddressable_broadcast(jid: str) -> bool:
             cid = (jid or "").strip().lower()
-            return cid == "status@broadcast" or cid.endswith("@newsletter")
+            # Both status pseudo-chat JIDs must be covered here, matching
+            # _is_status_broadcast_id (status@broadcast AND
+            # status@s.whatsapp.net) and gateway/session.py's status-alias
+            # handling. Omitting the @s.whatsapp.net form lets a status
+            # update slip through the intake gate on the open-DM path.
+            return (
+                cid in ("status@broadcast", "status@s.whatsapp.net")
+                or cid.endswith("@newsletter")
+            )
 
         if _is_unaddressable_broadcast(raw_chat_id) or _is_unaddressable_broadcast(raw_sender_id):
             return False

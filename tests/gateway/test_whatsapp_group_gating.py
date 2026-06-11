@@ -380,6 +380,20 @@ def test_status_broadcast_chats_are_always_dropped():
     )
     assert adapter._should_process_message(newsletter_msg) is False
 
+    # The OTHER status pseudo-chat JID form. WhatsApp surfaces status
+    # updates under both ``status@broadcast`` and ``status@s.whatsapp.net``;
+    # the intake gate's unaddressable-broadcast predicate must reject BOTH
+    # consistently. The predicate previously omitted the @s.whatsapp.net
+    # form, letting it slip through on the open-DM path while
+    # gateway/session.py still treated it as a status alias. Regression
+    # guard for that exact JID.
+    status_swn_msg = _dm_message(
+        body="[video received]",
+        chatId="status@s.whatsapp.net",
+        senderId="34612345678@s.whatsapp.net",
+    )
+    assert adapter._should_process_message(status_swn_msg) is False
+
 
 def test_broadcast_filter_runs_before_allowlist():
     """A status@broadcast message from an allowlisted sender still drops —
