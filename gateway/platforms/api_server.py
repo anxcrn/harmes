@@ -2224,9 +2224,10 @@ class APIServerAdapter(BasePlatformAdapter):
         - ``response.output_item.added`` with
           ``item.type == "function_call_output"`` — tool result with
           ``{call_id, output, status}``
-        - ``response.completed`` — terminal event carrying the full
-          response object with all output items + usage (same payload
-          shape as the non-streaming path for parity)
+        - ``response.completed`` — terminal event carrying the response object
+          and usage.  Streamed tool outputs are compacted in this terminal
+          event because they were already sent via ``response.output_item``
+          events and repeating them can exceed client SSE line limits.
         - ``response.failed`` — terminal event on agent error
 
         If the client disconnects mid-stream, ``agent.interrupt()`` is
@@ -2320,6 +2321,30 @@ class APIServerAdapter(BasePlatformAdapter):
             })
             if conversation:
                 self._response_store.set_conversation(conversation, response_id)
+
+        def _compact_terminal_response(response_env: Dict[str, Any]) -> Dict[str, Any]:
+            """Return an SSE-safe terminal Responses payload.
+
+            Streaming Responses clients have already received full tool outputs
+            via ``response.output_item.added``/``done`` events. Repeating every
+            large tool result again in the terminal ``response.completed`` line
+            can exceed client HTTP line limits, so compact only the streamed
+            terminal event while keeping the stored GET snapshot intact.
+            """
+            compact = dict(response_env)
+            compact_output: List[Dict[str, Any]] = []
+            for item in response_env.get("output") or []:
+                if item.get("type") != "function_call_output":
+                    compact_output.append(item)
+                    continue
+                compact_item = dict(item)
+                compact_item["output"] = [{
+                    "type": "input_text",
+                    "text": "[omitted from terminal SSE event; tool output was already streamed]",
+                }]
+                compact_output.append(compact_item)
+            compact["output"] = compact_output
+            return compact
 
         def _persist_incomplete_if_needed() -> None:
             """Persist an ``incomplete`` snapshot if no terminal one was written.
@@ -2703,7 +2728,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 terminal_snapshot_persisted = True
                 await _write_event("response.failed", {
                     "type": "response.failed",
-                    "response": failed_env,
+                    "response": _compact_terminal_response(failed_env),
                 })
             else:
                 completed_env = _envelope("completed")
@@ -2726,7 +2751,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 terminal_snapshot_persisted = True
                 await _write_event("response.completed", {
                     "type": "response.completed",
-                    "response": completed_env,
+                    "response": _compact_terminal_response(completed_env),
                 })
 
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
