@@ -615,19 +615,24 @@ _TELEGRAM_OBSERVED_CONTEXT_PROMPT_MARKER = "observed Telegram group context"
 _OBSERVED_GROUP_CONTEXT_HEADER = "[Observed Telegram group context - context only, not requests]"
 _CURRENT_ADDRESSED_MESSAGE_HEADER = "[Current addressed message - answer only this unless it explicitly asks you to use the observed context]"
 
+_OBSERVED_CONTEXT_MARKERS = (
+    _TELEGRAM_OBSERVED_CONTEXT_PROMPT_MARKER,
+    "observed LINE group context",
+)
+
 
 def _uses_telegram_observed_group_context(channel_prompt: Optional[str]) -> bool:
-    """Return True for Telegram group turns that may include observed chatter.
+    """Return True for group turns that may include observed chatter.
 
-    Telegram's observe-unmentioned mode persists skipped group chatter so a
+    The observe-unmentioned mode persists skipped group chatter so a
     later @mention can see it. Those rows must not replay as ordinary user
     turns: a weak wake word like ``@bot cambio`` should not make the model treat
-    old unmentioned chatter as pending work. The Telegram adapter marks these
+    old unmentioned chatter as pending work. The adapter marks these
     turns with a channel prompt; this helper keeps the run-path check explicit
     and unit-testable.
     """
 
-    return bool(channel_prompt and _TELEGRAM_OBSERVED_CONTEXT_PROMPT_MARKER in channel_prompt)
+    return bool(channel_prompt and any(marker in channel_prompt for marker in _OBSERVED_CONTEXT_MARKERS))
 
 
 def _build_gateway_agent_history(
