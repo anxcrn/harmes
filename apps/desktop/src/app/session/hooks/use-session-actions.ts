@@ -15,6 +15,8 @@ import { requestDesktopOnboarding } from '@/store/onboarding'
 import { $activeGatewayProfile, $newChatProfile, ensureGatewayProfile, normalizeProfileKey } from '@/store/profile'
 import {
   $currentCwd,
+  $cronSessions,
+  $messagingSessions,
   $messages,
   $sessions,
   $yoloActive,
@@ -457,7 +459,10 @@ export function useSessionActions({
 
       // Swap the single live gateway to this session's profile before any
       // gateway call (no-op when it's already on that profile / single-profile).
-      const storedForProfile = $sessions.get().find(session => session.id === storedSessionId)
+      const storedForProfile =
+        $sessions.get().find(session => session.id === storedSessionId) ??
+        $messagingSessions.get().find(session => session.id === storedSessionId) ??
+        $cronSessions.get().find(session => session.id === storedSessionId)
       const sessionProfile = storedForProfile?.profile
       await ensureGatewayProfile(sessionProfile)
 
