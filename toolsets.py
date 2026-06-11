@@ -63,6 +63,19 @@ _HERMES_CORE_TOOLS = [
     "send_message",
     # Home Assistant smart home control (gated on HASS_TOKEN via check_fn)
     "ha_list_entities", "ha_get_state", "ha_list_services", "ha_call_service",
+<<<<<<< HEAD
+    # Kanban multi-agent coordination — only in schema when the agent is
+    # spawned as a kanban worker (HERMES_KANBAN_TASK env set) or the current
+    # profile explicitly enables the kanban toolset. Gated via check_fn in
+    # tools/kanban_tools.py.
+    "kanban_show", "kanban_list",
+    "kanban_complete", "kanban_block", "kanban_heartbeat",
+    "kanban_comment", "kanban_create", "kanban_link",
+    "kanban_unblock",
+    # API and data tools
+    "rest_api_call", "csv_process",
+    # Computer use (macOS, gated on cua-driver being installed via check_fn)
+    "computer_use",
     # Kanban multi-agent coordination — only in schema when the agent is
     # spawned as a kanban worker (HERMES_KANBAN_TASK env set) or the current
     # profile explicitly enables the kanban toolset. Gated via check_fn in
@@ -73,6 +86,7 @@ _HERMES_CORE_TOOLS = [
     "kanban_unblock",
     # Computer use (macOS, gated on cua-driver being installed via check_fn)
     "computer_use",
+>>>>>>> fix: resolve conflict with main - merge kanban and computer_use tools
 ]
 
 # Webhook events may originate from untrusted third-party content (for example,
@@ -246,6 +260,18 @@ TOOLSETS = {
     "delegation": {
         "description": "Spawn subagents with isolated context for complex subtasks",
         "tools": ["delegate_task"],
+        "includes": []
+    },
+
+    "api": {
+        "description": "API integration tools for making HTTP requests to external services",
+        "tools": ["rest_api_call"],
+        "includes": []
+    },
+
+    "data": {
+        "description": "Data processing tools for CSV, JSON, and other data formats",
+        "tools": ["csv_process"],
         "includes": []
     },
 
