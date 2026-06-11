@@ -631,7 +631,8 @@ export function DesktopController() {
     lastGatewayProfileRef.current = activeGatewayProfile
     void refreshCurrentModel()
     void refreshActiveProfile()
-  }, [activeGatewayProfile, refreshCurrentModel])
+    void refreshHermesConfig()
+  }, [activeGatewayProfile, refreshCurrentModel, refreshHermesConfig])
 
   const composer = useComposerActions({
     activeSessionId,
