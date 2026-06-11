@@ -25,10 +25,11 @@ import pino from 'pino';
 import path from 'path';
 import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, unlinkSync } from 'fs';
 import { randomBytes } from 'crypto';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
 import qrcode from 'qrcode-terminal';
 import { matchesAllowedUser, parseAllowedUsers } from './allowlist.js';
+import { buildOpusFfmpegArgs } from './media-convert.js';
 
 // Parse CLI args
 const args = process.argv.slice(2);
@@ -644,8 +645,14 @@ app.post('/send-media', async (req, res) => {
         if (needsConversion) {
           tmpPath = path.join(tmpdir(), `hermes_voice_${randomBytes(6).toString('hex')}.ogg`);
           try {
-            execSync(
-              `ffmpeg -y -i ${JSON.stringify(filePath)} -ar 48000 -ac 1 -c:a libopus ${JSON.stringify(tmpPath)}`,
+            // execFileSync with an argument array — never goes through a
+            // shell, so a malicious filePath (e.g. containing $(...) or
+            // backticks) cannot inject commands. Replaces the prior
+            // execSync shell string, which double-quoted the paths but
+            // double quotes do not neutralize shell metacharacters.
+            execFileSync(
+              'ffmpeg',
+              buildOpusFfmpegArgs(filePath, tmpPath),
               { timeout: 30000, stdio: 'pipe' }
             );
             audioBuffer = readFileSync(tmpPath);
