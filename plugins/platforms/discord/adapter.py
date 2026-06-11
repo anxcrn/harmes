@@ -3733,6 +3733,7 @@ class DiscordAdapter(BasePlatformAdapter):
             user_name=interaction.user.display_name,
             thread_id=thread_id,
             chat_topic=chat_topic,
+            parent_chat_id=str(getattr(interaction.channel, "parent_id", "") or "") or None,
         )
 
         msg_type = MessageType.COMMAND if text.startswith("/") else MessageType.TEXT
@@ -3807,6 +3808,9 @@ class DiscordAdapter(BasePlatformAdapter):
         _chan = getattr(interaction, "channel", None)
         chat_topic = self._get_effective_topic(_chan, is_thread=True) if _chan else None
 
+        _parent_channel = self._thread_parent_channel(getattr(interaction, "channel", None))
+        _parent_id = str(getattr(_parent_channel, "id", "") or "")
+
         source = self.build_source(
             chat_id=thread_id,
             chat_name=chat_name,
@@ -3815,10 +3819,9 @@ class DiscordAdapter(BasePlatformAdapter):
             user_name=interaction.user.display_name,
             thread_id=thread_id,
             chat_topic=chat_topic,
+            parent_chat_id=_parent_id or None,
         )
 
-        _parent_channel = self._thread_parent_channel(getattr(interaction, "channel", None))
-        _parent_id = str(getattr(_parent_channel, "id", "") or "")
         _skills = self._resolve_channel_skills(thread_id, _parent_id or None)
         _channel_prompt = self._resolve_channel_prompt(thread_id, _parent_id or None)
         event = MessageEvent(
@@ -4263,15 +4266,27 @@ class DiscordAdapter(BasePlatformAdapter):
         thread_name = (name or "handoff").strip()[:80] or "handoff"
         reason = "Hermes session handoff"
 
-        # First try: create a thread directly on the channel.
+        # First try: create a thread directly on the channel.  Discord forum
+        # channels require a starter post/content and discord.py may return a
+        # ThreadWithMessage wrapper instead of the raw Thread, so handle both
+        # shapes.  Text channels use the plain create_thread signature.
         try:
             create = getattr(parent, "create_thread", None)
             if create is not None:
-                thread = await create(
-                    name=thread_name,
-                    auto_archive_duration=1440,
-                    reason=reason,
-                )
+                if isinstance(parent, getattr(discord, "ForumChannel", ())):
+                    created = await create(
+                        name=thread_name,
+                        content=f"\U0001f9f5 Hermes handoff: **{thread_name}**",
+                        auto_archive_duration=1440,
+                        reason=reason,
+                    )
+                    thread = getattr(created, "thread", created)
+                else:
+                    thread = await create(
+                        name=thread_name,
+                        auto_archive_duration=1440,
+                        reason=reason,
+                    )
                 return str(thread.id)
         except Exception as direct_error:
             logger.debug(
