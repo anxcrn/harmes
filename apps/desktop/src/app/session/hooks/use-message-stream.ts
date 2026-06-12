@@ -55,8 +55,7 @@ interface MessageStreamOptions {
   queryClient: QueryClient
   refreshHermesConfig: () => Promise<void>
   refreshSessions: () => Promise<void>
-  sessionStateByRuntimeIdRef: MutableRefObject<Map<string, ClientSessionState>>
-  updateSessionState: (
+  sessionStateByRuntimeIdRef: MutableRefObject<Map<string, ClientSessionState>>  updateSessionState: (
     sessionId: string,
     updater: (state: ClientSessionState) => ClientSessionState,
     storedSessionId?: string | null
@@ -249,8 +248,7 @@ export function useMessageStream({
   queryClient,
   refreshHermesConfig,
   refreshSessions,
-  sessionStateByRuntimeIdRef,
-  updateSessionState
+  sessionStateByRuntimeIdRef,  updateSessionState
 }: MessageStreamOptions) {
   const sessionInterrupted = useCallback(
     (sessionId: string) => sessionStateByRuntimeIdRef.current.get(sessionId)?.interrupted ?? false,
@@ -698,8 +696,7 @@ export function useMessageStream({
         return
       }
 
-      const sessionId = explicitSid || activeSessionIdRef.current
-      const isActiveEvent = !!sessionId && sessionId === activeSessionIdRef.current
+      const sessionId = explicitSid || activeSessionIdRef.current      const isActiveEvent = !!sessionId && sessionId === activeSessionIdRef.current
 
       if (event.type === 'gateway.ready') {
         return
@@ -1060,8 +1057,7 @@ export function useMessageStream({
       flushQueuedDeltas,
       queryClient,
       refreshHermesConfig,
-      sessionInterrupted,
-      updateSessionState,
+      sessionInterrupted,      updateSessionState,
       upsertToolCall
     ]
   )
