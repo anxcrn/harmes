@@ -1461,6 +1461,49 @@ def _tui_need_npm_install(root: Path) -> bool:
     return False
 
 
+def _node_deps_need_install(root: Path) -> bool:
+    """True when node_modules is missing or behind package-lock.json.
+
+    Compares ``package-lock.json`` against ``node_modules/.package-lock.json``
+    (npm's hidden lockfile) by content, not mtime — git checkouts and npm
+    rewrites can bump the root lockfile's timestamp even when installed deps
+    already match.  Falls back to mtime comparison if either file is
+    unparseable.  Returns True conservatively when the lockfile or marker is
+    absent.
+    """
+    lock = root / "package-lock.json"
+    if not lock.is_file():
+        return True
+    marker = root / "node_modules" / ".package-lock.json"
+    if not marker.is_file():
+        return True
+
+    try:
+        wanted = json.loads(lock.read_text(encoding="utf-8")).get("packages") or {}
+        installed = json.loads(marker.read_text(encoding="utf-8")).get("packages") or {}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return lock.stat().st_mtime > marker.stat().st_mtime
+
+    def comparable(pkg: dict) -> dict:
+        return {k: v for k, v in pkg.items() if k not in _NPM_LOCK_RUNTIME_KEYS}
+
+    for name, pkg in wanted.items():
+        if not name:
+            continue
+        if not isinstance(pkg, dict):
+            continue
+        if name not in installed:
+            if pkg.get("optional") or pkg.get("peer"):
+                continue
+            return True
+        if isinstance(installed[name], dict) and comparable(pkg) != comparable(
+            installed[name]
+        ):
+            return True
+
+    return False
+
+
 _TUI_BUILD_INPUT_DIRS = (
     "src",
     "packages/hermes-ink/src",
@@ -7467,49 +7510,36 @@ def _update_node_dependencies() -> None:
     if not (PROJECT_ROOT / "package.json").exists():
         return
 
-    # With a single workspace lockfile the root install would cover ALL
-    # workspaces — but apps/desktop pulls in Electron as a devDependency,
-    # and its postinstall downloads a ~200MB binary.  Most users don't
-    # need desktop during `hermes update`, so we install root-only first
-    # then add just the workspaces the CLI/TUI/web build actually requires.
-    # Desktop deps are installed on demand by the desktop launcher
-    # (see _desktop_build_needed).
+    if not _node_deps_need_install(PROJECT_ROOT):
+        return
+
+    # Named --workspace selectors include only ui-tui and web, so
+    # apps/desktop is never resolved and Electron's postinstall (~200 MB
+    # binary download) never runs here.  Desktop deps are installed on
+    # demand by the desktop launcher (see _desktop_build_needed).
+    # --include-workspace-root=true re-adds root-level deps (e.g.
+    # agent-browser) that a workspace-scoped install would otherwise prune.
     print("→ Updating Node.js dependencies...")
-    extra_args = ["--no-fund", "--no-audit", "--progress=false"]
+    install_args = [
+        "--no-fund", "--no-audit", "--progress=false",
+        "--workspace", "ui-tui", "--workspace", "web",
+        "--include-workspace-root=true",
+    ]
 
     nixos_env = _nixos_build_env()
 
-    # Step 1: root install (no workspace recursion).
-    root_args = [*extra_args, "--workspaces=false"]
-    root_result = _run_npm_install_deterministic(
+    result = _run_npm_install_deterministic(
         npm,
         PROJECT_ROOT,
-        extra_args=tuple(root_args),
+        extra_args=tuple(install_args),
         capture_output=False,
         env=nixos_env,
     )
-    if root_result.returncode != 0:
-        print("  ⚠ npm install failed in repo root")
-        stderr = (root_result.stderr or "").strip() if root_result.stderr else ""
-        if stderr:
-            print(f"    {stderr.splitlines()[-1]}")
-        return
-
-    # Step 2: install only the workspaces update needs (ui-tui, web).
-    # --workspace selects specific workspaces; the rest (desktop) are skipped.
-    ws_args = [*extra_args, "--workspace", "ui-tui", "--workspace", "web"]
-    ws_result = _run_npm_install_deterministic(
-        npm,
-        PROJECT_ROOT,
-        extra_args=tuple(ws_args),
-        capture_output=False,
-        env=nixos_env,
-    )
-    if ws_result.returncode == 0:
+    if result.returncode == 0:
         print("  ✓ repo root + ui-tui, web workspaces (desktop skipped)")
     else:
-        print("  ⚠ npm workspace install failed")
-        stderr = (ws_result.stderr or "").strip() if ws_result.stderr else ""
+        print("  ⚠ npm install failed")
+        stderr = (result.stderr or "").strip() if result.stderr else ""
         if stderr:
             print(f"    {stderr.splitlines()[-1]}")
 
