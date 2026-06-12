@@ -1816,6 +1816,10 @@ def _apply_env_overrides(config: GatewayConfig) -> None:
         if Platform.WECOM_CALLBACK not in config.platforms:
             config.platforms[Platform.WECOM_CALLBACK] = PlatformConfig()
         config.platforms[Platform.WECOM_CALLBACK].enabled = True
+        try:
+            wecom_callback_port = int(os.getenv("WECOM_CALLBACK_PORT", "8645"))
+        except ValueError:
+            wecom_callback_port = 8645
         config.platforms[Platform.WECOM_CALLBACK].extra.update({
             "corp_id": wecom_callback_corp_id,
             "corp_secret": wecom_callback_corp_secret,
@@ -1823,7 +1827,7 @@ def _apply_env_overrides(config: GatewayConfig) -> None:
             "token": os.getenv("WECOM_CALLBACK_TOKEN", ""),
             "encoding_aes_key": os.getenv("WECOM_CALLBACK_ENCODING_AES_KEY", ""),
             "host": os.getenv("WECOM_CALLBACK_HOST", "0.0.0.0"),
-            "port": int(os.getenv("WECOM_CALLBACK_PORT", "8645")),
+            "port": wecom_callback_port,
         })
 
     # Weixin (personal WeChat via iLink Bot API)
