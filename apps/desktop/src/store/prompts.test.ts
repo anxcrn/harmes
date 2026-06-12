@@ -66,8 +66,8 @@ describe('approval prompt store', () => {
       {
         mesh_id: 'mesh-ko',
         org_id: 'org-studios',
-        requested_by: { display_name: 'Khristine', platform: 'discord', principal_id: 'principal-k' },
-        requested_via: 'Discord',
+        requested_by: { display_name: 'Khristine', platform: 'external-channel', principal_id: 'principal-k' },
+        requested_via: 'external-channel',
         target_audience: { kind: 'owner_admin' }
       },
       { targetAudience: { kind: 'owner_admin' } }
@@ -83,8 +83,8 @@ describe('approval prompt store', () => {
     expect($approvalRequest.get()?.context).toMatchObject({
       meshId: 'mesh-ko',
       orgId: 'org-studios',
-      requestedBy: { displayName: 'Khristine', platform: 'discord', principalId: 'principal-k' },
-      requestedVia: 'Discord',
+      requestedBy: { displayName: 'Khristine', platform: 'external-channel', principalId: 'principal-k' },
+      requestedVia: 'external-channel',
       targetAudience: { kind: 'owner_admin' }
     })
   })
@@ -161,11 +161,11 @@ describe('normalizePromptContext', () => {
       normalizePromptContext({
         actor: { name: 'Omar', device_id: 'mac', user_id: '42' },
         audience: 'owner_or_admin',
-        via: 'Telegram'
+        via: 'external-channel'
       })
     ).toMatchObject({
       requestedBy: { displayName: 'Omar', deviceId: 'mac', platformUserId: '42' },
-      requestedVia: 'Telegram',
+      requestedVia: 'external-channel',
       targetAudience: { kind: 'owner_admin' }
     })
   })
