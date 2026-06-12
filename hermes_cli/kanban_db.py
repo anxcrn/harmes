@@ -76,6 +76,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -86,7 +87,7 @@ import time
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Optional, Protocol
 
 from toolsets import get_toolset_names
 
@@ -801,6 +802,13 @@ class Task:
     # set the env var. Lets clients render a per-session board without
     # relying on tenant + time-window heuristics.
     session_id: Optional[str] = None
+    # Name of the spawn backend that launches this task's worker, keyed
+    # into the spawn-backend registry (``register_spawn_backend``). NULL
+    # (the common case) selects the default ``hermes-native`` backend; an
+    # unknown/stale value falls back to native with a warning rather than
+    # wedging dispatch (see ``resolve_spawn_backend``). Honoured per-task
+    # by ``_select_spawn_backend``.
+    harness: Optional[str] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Task":
@@ -875,6 +883,9 @@ class Task:
             ),
             session_id=(
                 row["session_id"] if "session_id" in keys else None
+            ),
+            harness=(
+                row["harness"] if "harness" in keys and row["harness"] else None
             ),
         )
 
@@ -1037,7 +1048,12 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- for tasks created from the CLI, dashboard, or any path that doesn't
     -- set the env var. Indexed so per-session list queries stay cheap on
     -- larger boards.
-    session_id           TEXT
+    session_id           TEXT,
+    -- Name of the spawn backend that launches this task's worker, keyed
+    -- into the spawn-backend registry. NULL (the common case) selects the
+    -- default ``hermes-native`` backend; unknown values fall back to native
+    -- with a warning. Honoured per-task by ``_select_spawn_backend``.
+    harness              TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -1693,6 +1709,15 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
             conn, "tasks", "session_id", "session_id TEXT"
         )
 
+    if "harness" not in cols:
+        # Per-task spawn-backend selector for bring-your-own-harness
+        # dispatch. NULL on legacy rows and in the common case selects the
+        # default ``hermes-native`` backend, preserving the behaviour rows
+        # had before the column existed. Unknown values fall back to native
+        # with a warning (see ``resolve_spawn_backend``), so a stale value
+        # never wedges dispatch.
+        _add_column_if_missing(conn, "tasks", "harness", "harness TEXT")
+
     # Indexes over additive ``tasks`` columns must be created after the
     # columns exist. Keeping them in SCHEMA_SQL breaks legacy boards: SQLite
     # parses each statement in ``executescript`` against the live schema, so a
@@ -2071,6 +2096,7 @@ def create_task(
     goal_max_turns: Optional[int] = None,
     initial_status: str = "running",
     session_id: Optional[str] = None,
+    harness: Optional[str] = None,
     board: Optional[str] = None,
 ) -> str:
     """Create a new task and optionally link it under parent tasks.
@@ -2113,6 +2139,11 @@ def create_task(
         branch_name = str(branch_name).strip() or None
     if branch_name and workspace_kind != "worktree":
         raise ValueError("branch_name is only valid for worktree workspaces")
+    if harness is not None:
+        # Free-form backend name; empty/whitespace collapses to NULL so the
+        # dispatcher uses the default backend. Unknown-but-nonempty names are
+        # tolerated here and resolved (with a warning) at dispatch time.
+        harness = str(harness).strip() or None
     parents = tuple(p for p in parents if p)
 
     # Normalise + validate skills: strip whitespace, drop empties, dedupe
@@ -2236,8 +2267,9 @@ def create_task(
                         id, title, body, assignee, status, priority,
                         created_by, created_at, workspace_kind, workspace_path,
                         branch_name, tenant, idempotency_key, max_runtime_seconds,
-                        skills, max_retries, goal_mode, goal_max_turns, session_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        skills, max_retries, goal_mode, goal_max_turns, session_id,
+                        harness
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id,
@@ -2259,6 +2291,7 @@ def create_task(
                         1 if goal_mode else 0,
                         int(goal_max_turns) if goal_max_turns is not None else None,
                         session_id,
+                        harness,
                     ),
                 )
                 for pid in parents:
@@ -3091,6 +3124,9 @@ def claim_review_task(
     claimer: Optional[str] = None,
 ) -> Optional[Task]:
     """Atomically transition ``review -> running``.
+
+    Currently unreachable: the only caller is the dead review-column dispatch in
+    :func:`dispatch_once`; retained but marked for removal.
 
     Returns the claimed ``Task`` on success, ``None`` if the task was
     already claimed (or is not in ``review`` status).
@@ -4736,7 +4772,21 @@ def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
         return p
     if kind == "worktree":
         if not task.workspace_path:
-            # Default: .worktrees/<id>/ under CWD.  Worker skill creates it.
+            # Default worktree root: ``<assignee-profile-home>/.worktrees/<id>``.
+            # Anchor to the ASSIGNEE's profile home, NOT ``Path.cwd()``: the
+            # dispatcher runs inside whichever profile owns the gateway, so a
+            # CWD-relative root silently rooted every executor's worktree under
+            # the gateway profile's dir, mixing unrelated profiles' checkouts
+            # under one shared ``.git/worktrees`` registry. Resolving the
+            # assignee's home keeps each executor's worktrees under its own
+            # profile. Falls back to the legacy CWD-relative path only when no
+            # assignee is set or the profile cannot be resolved.
+            if task.assignee:
+                try:
+                    from hermes_cli.profiles import get_profile_dir
+                    return get_profile_dir(task.assignee) / ".worktrees" / task.id
+                except Exception:
+                    pass
             return Path.cwd() / ".worktrees" / task.id
         p = Path(task.workspace_path).expanduser()
         if not p.is_absolute():
@@ -6004,6 +6054,10 @@ def has_spawnable_review(conn: sqlite3.Connection) -> bool:
     Mirror of :func:`has_spawnable_ready` for the review column —
     used by the health telemetry to decide whether the dispatcher
     should have spawned a review agent.
+
+    Currently unreachable: the review-column dispatch never fires (nothing
+    transitions a task into status='review'), so this helper has no live
+    callers; retained but marked for removal.
     """
     rows = conn.execute(
         "SELECT DISTINCT assignee FROM tasks "
@@ -6336,6 +6390,14 @@ def dispatch_once(
                 result.auto_blocked.append(claimed.id)
 
     # ---- review column dispatch ----
+    #
+    # NOTE: this lane is currently unreachable and is marked for removal. No
+    # tool, CLI verb, MCP surface, or API transitions a task INTO
+    # status='review', so this loop never runs on any supported path, and the
+    # ``sdlc-review`` skill it force-loads below does not exist. Retained (not
+    # deleted) for now so the removal can be reviewed on its own — do not build
+    # on it.
+    #
     # Review tasks are tasks that a worker moved to 'review' after
     # creating a PR.  The dispatcher spawns a review agent (loading
     # sdlc-review skill) that verifies the PR and either merges (→ done)
@@ -6381,11 +6443,11 @@ def dispatch_once(
         # Persist the resolved workspace path so the worker can cd there.
         set_workspace_path(conn, claimed.id, str(workspace))
         _maybe_emit_scratch_tip(conn, claimed.id, claimed.workspace_kind)
-        # Force-load sdlc-review skill for review agents.  The
-        # _default_spawn function already auto-loads kanban-worker, and
-        # appends task.skills via --skills.  Setting task.skills here
-        # means the review agent gets both kanban-worker (lifecycle)
-        # and sdlc-review (review logic: AC verification, merge, etc.).
+        # Unreachable (see note above): ``sdlc-review`` is a non-existent skill.
+        # This force-load previously crashed the review worker at CLI startup
+        # (Unknown skill(s): sdlc-review); _default_spawn now availability-guards
+        # per-task skills, so it is dropped-with-warning instead — but the whole
+        # review lane is unreachable and marked for removal regardless.
         claimed.skills = ["sdlc-review"]
         _spawn = spawn_fn if spawn_fn is not None else _default_spawn
         try:
@@ -6610,6 +6672,33 @@ def _resolve_hermes_argv() -> list[str]:
     return _module_hermes_argv()
 
 
+def _kanban_skill_available(hermes_home: Optional[str], skill_name: str) -> bool:
+    """True if a force-loadable skill ``skill_name`` resolves for the home the
+    spawned worker will run under.
+
+    Generalizes :func:`_kanban_worker_skill_available` to ANY per-task skill so
+    an unresolved name is dropped-with-warning at spawn time instead of crashing
+    the worker at CLI startup (``ValueError: Unknown skill(s): <name>``) before
+    the agent loop runs. An unset ``hermes_home`` means the worker falls back to
+    the default root home (``~/.hermes``).
+    """
+    from pathlib import Path as _Path
+
+    if not skill_name:
+        return False
+    base = _Path(hermes_home) if hermes_home else (_Path.home() / ".hermes")
+    skills_root = base / "skills"
+    if not skills_root.is_dir():
+        return False
+    try:
+        for skill_md in skills_root.rglob(f"{skill_name}/SKILL.md"):
+            if skill_md.is_file():
+                return True
+    except OSError:
+        pass
+    return False
+
+
 def _kanban_worker_skill_available(hermes_home: Optional[str]) -> bool:
     """True if the bundled ``kanban-worker`` skill resolves for the home the
     spawned worker will run under.
@@ -6626,23 +6715,12 @@ def _kanban_worker_skill_available(hermes_home: Optional[str]) -> bool:
     """
     from pathlib import Path as _Path
 
-    # An unset HERMES_HOME means the worker falls back to the default root
-    # home (``~/.hermes``), which ships the bundled skill.
-    base = _Path(hermes_home) if hermes_home else (_Path.home() / ".hermes")
-    skills_root = base / "skills"
-    if not skills_root.is_dir():
-        return False
-    # Canonical bundled location first (cheap), then a bounded scan for
+    # Canonical bundled location first (cheap), then the general resolver for
     # profiles that have it nested elsewhere.
-    if (skills_root / "devops" / "kanban-worker" / "SKILL.md").is_file():
+    base = _Path(hermes_home) if hermes_home else (_Path.home() / ".hermes")
+    if (base / "skills" / "devops" / "kanban-worker" / "SKILL.md").is_file():
         return True
-    try:
-        for skill_md in skills_root.rglob("kanban-worker/SKILL.md"):
-            if skill_md.is_file():
-                return True
-    except OSError:
-        pass
-    return False
+    return _kanban_skill_available(hermes_home, "kanban-worker")
 
 
 def _worker_terminal_timeout_env(
@@ -6675,25 +6753,125 @@ def _worker_terminal_timeout_env(
     return str(desired)
 
 
-def _default_spawn(
+# ---------------------------------------------------------------------------
+# Pluggable spawn backends ("bring-your-own harness")
+# ---------------------------------------------------------------------------
+#
+# A kanban task is executed by a *spawn backend*: a small object that knows how
+# to launch some agent harness for the task. The dispatcher assembles a
+# vendor-neutral ``SpawnContext`` (profile, env pins, prompt, workspace, log
+# path, resolved skills) and hands it to the backend's ``launch()``.
+#
+# Today exactly one backend ships and is always the default: ``hermes-native``,
+# which runs the in-tree ``hermes -p <profile> chat -q`` worker. The seam exists
+# so additional harnesses (driven via durable terminal lanes, external CLIs,
+# etc.) can be registered and selected per task/profile/board WITHOUT the engine
+# hardcoding any particular vendor CLI. Backend selection becomes data, not a
+# branch in this function.
+
+
+@dataclass(frozen=True)
+class SpawnContext:
+    """Everything a spawn backend needs to launch a worker for one task.
+
+    Assembled by ``_assemble_spawn_context`` and harness-agnostic: it carries
+    no ``hermes``-specific argv. A backend decides how to deliver ``prompt``
+    and ``skills`` to whatever harness it drives (CLI flags, prompt injection,
+    a terminal lane, ...).
+    """
+
+    task: Task
+    workspace: str
+    board: Optional[str]
+    profile: str
+    env: dict[str, str]
+    prompt: str
+    log_path: Path
+    skills: list[str]
+
+
+class SpawnBackend(Protocol):
+    """A harness launcher. Implementations may live in or out of tree.
+
+    ``launch`` starts the harness for ``ctx.task`` and returns the OS pid the
+    dispatcher should watch for crash detection (or ``None`` when the backend
+    is not process-trackable). It may raise to signal a spawn failure, which
+    the dispatcher records via ``_record_spawn_failure``.
+    """
+
+    name: str
+
+    def launch(self, ctx: SpawnContext) -> Optional[int]:
+        ...
+
+
+_SPAWN_BACKENDS: dict[str, SpawnBackend] = {}
+
+DEFAULT_SPAWN_BACKEND = "hermes-native"
+
+
+def register_spawn_backend(backend: SpawnBackend) -> None:
+    """Register a spawn backend under ``backend.name`` (last write wins)."""
+    _SPAWN_BACKENDS[backend.name] = backend
+
+
+def resolve_spawn_backend(name: Optional[str]) -> SpawnBackend:
+    """Look up a backend by name, falling back to the native default.
+
+    An unknown or empty name resolves to ``hermes-native`` rather than raising:
+    a stale or mistyped harness value must never wedge dispatch — the task still
+    runs on the always-available native backend (a warning is logged so the
+    misconfiguration is visible).
+    """
+    if name:
+        backend = _SPAWN_BACKENDS.get(name)
+        if backend is not None:
+            return backend
+        _log.warning(
+            "unknown spawn backend %r; falling back to %s",
+            name, DEFAULT_SPAWN_BACKEND,
+        )
+    return _SPAWN_BACKENDS[DEFAULT_SPAWN_BACKEND]
+
+
+def _select_spawn_backend(task: Task, board: Optional[str]) -> SpawnBackend:
+    """Resolve which backend runs ``task``.
+
+    Selection precedence (first hit wins):
+
+    1. the task's ``harness`` column (explicit per-task override);
+    2. the board's ``kanban.harness`` default (``<board>/board.yaml``);
+    3. the executor profile's ``kanban.harness`` default
+       (``<assignee-profile>/config.yaml``);
+    4. the always-available ``hermes-native`` backend.
+
+    The board/profile config defaults let a whole board or profile opt into a
+    harness without stamping every task. An unknown/stale name at any level
+    falls back to native with a warning rather than wedging dispatch -- see
+    ``resolve_spawn_backend``.
+    """
+    name = task.harness or _config_harness_name(task, board)
+    return resolve_spawn_backend(name)
+
+
+def _assemble_spawn_context(
     task: Task,
     workspace: str,
     *,
     board: Optional[str] = None,
-) -> Optional[int]:
-    """Fire-and-forget ``hermes -p <profile> chat -q ...`` subprocess.
+) -> SpawnContext:
+    """Build the harness-agnostic context for spawning ``task``'s worker.
 
-    Returns the spawned child's PID so the dispatcher can detect crashes
-    before the claim TTL expires. The child's completion is still observed
-    via the ``complete`` / ``block`` transitions the worker writes itself;
-    the PID check is a safety net for crashes, OOM kills, and Ctrl+C.
+    Resolves the profile, the fully-pinned child env (``HERMES_KANBAN_*`` board
+    / DB / workspaces / goal-mode / timeouts), the per-task log path (rotated),
+    and the availability-filtered skill list. No harness-specific argv is built
+    here — that is the backend's job.
 
-    ``board`` pins the child's kanban context to that board: the child's
-    ``HERMES_KANBAN_DB`` / ``HERMES_KANBAN_BOARD`` / workspaces_root env
-    vars all resolve to the same board the dispatcher claimed the task
-    from. Workers cannot accidentally see other boards.
+    ``board`` pins the child's kanban context to that board: the resulting
+    ``HERMES_KANBAN_DB`` / ``HERMES_KANBAN_BOARD`` / workspaces_root env vars
+    all resolve to the same board the dispatcher claimed the task from, so
+    workers cannot accidentally see other boards.
     """
-    import subprocess
     if not task.assignee:
         raise ValueError(f"task {task.id} has no assignee")
 
@@ -6770,83 +6948,458 @@ def _default_spawn(
     # attributed correctly regardless of how the child loads config.
     env["HERMES_PROFILE"] = profile_arg
 
-    cmd = [
-        *_resolve_hermes_argv(),
-        "-p", profile_arg,
-        # Worker subprocesses switch to a profile-scoped HERMES_HOME above,
-        # so they see that profile's shell-hook allowlist instead of the
-        # dispatcher's root allowlist. Pass --accept-hooks explicitly so
-        # profile-local worker sessions still register configured hooks.
-        "--accept-hooks",
-    ]
-    # Auto-load the kanban-worker skill so every dispatched worker
-    # has the pattern library (good summary/metadata shapes, retry
-    # diagnostics, block-reason examples) in its context, even if
-    # the profile hasn't wired it into skills config. The MANDATORY
-    # lifecycle is already in the system prompt via KANBAN_GUIDANCE;
-    # this skill is the deeper reference. Users can point a profile
-    # at a different/additional skill via config if they want —
-    # --skills is additive to the profile's default skill set.
+    # Resolve the per-task force-loaded skills, availability-filtered.
     #
-    # Only add the flag when the skill actually resolves for the home
-    # the worker runs under: the bundled skill is absent from many
-    # profile-scoped skills dirs, and preloading a missing skill is
-    # fatal at CLI startup. Omitting it is safe — the lifecycle
-    # contract still ships via KANBAN_GUIDANCE.
+    # The built-in kanban-worker skill loads first (when present): every
+    # dispatched worker gets the pattern library (good summary/metadata shapes,
+    # retry diagnostics, block-reason examples) in its context, even if the
+    # profile hasn't wired it into skills config. The MANDATORY lifecycle
+    # already ships in the system prompt via KANBAN_GUIDANCE; this skill is the
+    # deeper reference.
+    #
+    # Per-task skills follow, deduped against the built-in. EVERY name is
+    # availability-guarded: an unresolved skill is fatal at the worker's CLI
+    # startup (``Unknown skill(s): <name>``), crashing it before the agent loop
+    # runs. Drop-with-warning degrades gracefully — the task still runs, just
+    # without that skill's pattern library.
+    #
+    # How these names reach the harness (``--skills`` flags, prompt injection,
+    # ...) is the backend's concern; here we only decide *which* apply.
+    skills: list[str] = []
     if _kanban_worker_skill_available(env.get("HERMES_HOME")):
-        cmd.extend(["--skills", "kanban-worker"])
-    # Per-task force-loaded skills. Each name goes in its own
-    # `--skills X` pair rather than a single comma-joined arg: the CLI
-    # accepts both forms (action='append' + comma-split), but
-    # per-name pairs are easier to read in `ps` output and avoid any
-    # quoting ambiguity if a skill name ever contains unusual chars.
-    # Dedupe against the built-in so we don't double-load kanban-worker
-    # if a task author asks for it explicitly.
+        skills.append("kanban-worker")
     if task.skills:
+        worker_home = env.get("HERMES_HOME")
         for sk in task.skills:
-            if sk and sk != "kanban-worker":
-                cmd.extend(["--skills", sk])
-    if task.model_override:
-        cmd.extend(["-m", task.model_override])
-    cmd.extend([
-        "chat",
-        "-q", prompt,
-    ])
-    # Redirect output to a per-task log under <board-root>/logs/.
-    # Anchored at the board root (not the shared kanban root), so
-    # `hermes kanban log` on a specific board reads its own file and
-    # logs don't collide across boards that happen to share task ids.
+            if not sk or sk == "kanban-worker":
+                continue
+            if _kanban_skill_available(worker_home, sk):
+                skills.append(sk)
+            else:
+                _log.warning(
+                    "kanban task %s: dropping unresolved force-loaded skill %r "
+                    "(not found under %s/skills) to avoid worker startup crash",
+                    task.id, sk, worker_home or "~/.hermes",
+                )
+
+    # Per-task log under <board-root>/logs/. Anchored at the board root (not
+    # the shared kanban root) so `hermes kanban log` on a specific board reads
+    # its own file and logs don't collide across boards that share a task id.
     log_dir = worker_logs_dir(board=board)
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"{task.id}.log"
     rotate_bytes, backup_count = worker_log_rotation_config()
     _rotate_worker_log(log_path, rotate_bytes, backup_count)
 
-    # Use 'a' so a re-run on unblock appends rather than overwrites.
-    log_f = open(log_path, "ab")
+    return SpawnContext(
+        task=task,
+        workspace=workspace,
+        board=board,
+        profile=profile_arg,
+        env=env,
+        prompt=prompt,
+        log_path=log_path,
+        skills=skills,
+    )
+
+
+class _HermesNativeBackend:
+    """Default backend: the in-tree ``hermes -p <profile> chat -q`` worker.
+
+    Behavior-preserving — this is the exact argv + detached ``Popen`` the
+    dispatcher used before spawn backends existed. Always registered, and used
+    whenever a task does not select another harness.
+    """
+
+    name = "hermes-native"
+
+    def launch(self, ctx: SpawnContext) -> Optional[int]:
+        import subprocess
+
+        cmd = [
+            *_resolve_hermes_argv(),
+            "-p", ctx.profile,
+            # Worker subprocesses switch to a profile-scoped HERMES_HOME, so
+            # they see that profile's shell-hook allowlist instead of the
+            # dispatcher's root allowlist. Pass --accept-hooks explicitly so
+            # profile-local worker sessions still register configured hooks.
+            "--accept-hooks",
+        ]
+        # One `--skills X` pair per resolved skill rather than a single
+        # comma-joined arg: the CLI accepts both forms (action='append' +
+        # comma-split), but per-name pairs are easier to read in `ps` output
+        # and avoid quoting ambiguity if a skill name ever contains unusual
+        # chars. The list is already deduped + availability-filtered in
+        # _assemble_spawn_context (kanban-worker first, then per-task skills).
+        for sk in ctx.skills:
+            cmd.extend(["--skills", sk])
+        if ctx.task.model_override:
+            cmd.extend(["-m", ctx.task.model_override])
+        cmd.extend([
+            "chat",
+            "-q", ctx.prompt,
+        ])
+
+        # Use 'a' so a re-run on unblock appends rather than overwrites.
+        log_f = open(ctx.log_path, "ab")
+        try:
+            proc = subprocess.Popen(  # noqa: S603 -- argv is a fixed list built above
+                cmd,
+                cwd=ctx.workspace if os.path.isdir(ctx.workspace) else None,
+                stdin=subprocess.DEVNULL,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                env=ctx.env,
+                start_new_session=True,
+                creationflags=subprocess.CREATE_NO_WINDOW if _IS_WINDOWS else 0,
+            )
+        except FileNotFoundError:
+            log_f.close()
+            raise RuntimeError(
+                "`hermes` executable not found on PATH. "
+                "Install Hermes Agent or activate its venv before running the kanban dispatcher."
+            )
+        # NOTE: we intentionally do NOT close log_f here — we want Popen's
+        # child process to keep writing after this function returns.  The
+        # handle is kept alive by the child's inheritance.  The parent's
+        # reference goes out of scope and is GC'd, but the OS-level FD stays
+        # open in the child until the child exits.
+        return proc.pid
+
+
+register_spawn_backend(_HermesNativeBackend())
+
+
+# ---------------------------------------------------------------------------
+# Pluggable harness support: prompt compiler, profile/board config, and the
+# first non-native backend (the configured CLI run as a detached worker).
+# ---------------------------------------------------------------------------
+#
+# The spawn-backend seam (assemble context -> select backend -> launch) plus the
+# per-task ``harness`` column let a task run on a harness other than the in-tree
+# native worker. The three pieces below make a non-native harness usable:
+#
+#   * ``compile_task_prompt`` — renders the harness-agnostic ``SpawnContext``
+#     into the task brief an external CLI consumes (a file / stdin), since such
+#     CLIs don't take the native ``hermes -p <profile> chat -q`` argv.
+#   * profile/board harness config — a small schema + loader so a board or the
+#     executor profile can select and parametrise a backend (``kanban.harness``
+#     / ``kanban.harnesses.<name>``) without a per-task column.
+#   * ``CliExecBackend`` — runs the configured CLI non-interactively as a
+#     detached worker process (the native backend's launch shape), delivering
+#     the brief on stdin or as a file argument. No tmux: a one-shot exec needs
+#     no terminal, and the detached child already survives the dispatcher.
+
+
+def compile_task_prompt(ctx: SpawnContext) -> str:
+    """Render a harness-agnostic :class:`SpawnContext` into a CLI task brief.
+
+    The native backend hands the worker its context as argv + env. External
+    harnesses (codex / claude / agy / ...) instead read an instruction file or
+    stdin, so the same context (task, workspace, profile, resolved skills,
+    board) is compiled here into a deterministic Markdown brief any such CLI
+    can consume verbatim.
+
+    Vendor-neutral by construction: no CLI flags appear here. The board / DB /
+    task are pinned in the child env (``HERMES_KANBAN_*``), so the brief refers
+    to them by name (``$HERMES_KANBAN_TASK``) rather than hardcoding paths, and
+    states the kanban lifecycle contract the worker must honour to finish.
+    """
+    task = ctx.task
+    lines: list[str] = [f"# Kanban task {task.id}", ""]
+    if task.title and task.title.strip():
+        lines += [f"**{task.title.strip()}**", ""]
+    lines += [
+        f"- task id: `{task.id}`",
+        f"- board: `{ctx.board or get_current_board()}`",
+        f"- profile: `{ctx.profile}`",
+        f"- workspace: `{ctx.workspace}`",
+    ]
+    if task.branch_name:
+        lines.append(f"- branch: `{task.branch_name}`")
+    if task.model_override:
+        lines.append(f"- model: `{task.model_override}`")
+    lines.append("")
+
+    if task.body and task.body.strip():
+        lines += ["## Brief", "", task.body.strip(), ""]
+
+    if ctx.skills:
+        lines += [
+            "## Reference skills",
+            "",
+            "Load these skill pattern-libraries first (if your harness "
+            "supports skills):",
+        ]
+        lines += [f"- `{sk}`" for sk in ctx.skills]
+        lines.append("")
+
+    lines += [
+        "## Lifecycle (MANDATORY)",
+        "",
+        "You are a kanban worker. Your task id is in the environment as "
+        "`$HERMES_KANBAN_TASK`. When your work is committed and pushed, finish "
+        "the task:",
+        "",
+        "```sh",
+        'hermes kanban complete "$HERMES_KANBAN_TASK" --summary "<what you did>"',
+        "```",
+        "",
+        "If you are blocked (need review, missing input, failing dependency), "
+        "record it instead of exiting silently:",
+        "",
+        "```sh",
+        'hermes kanban block "$HERMES_KANBAN_TASK" --reason "<why>"',
+        "```",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+# --- profile/board harness config ------------------------------------------
+
+_KANBAN_CONFIG_KEY = "kanban"
+
+
+def _read_yaml_mapping(path: Path) -> dict:
+    """Best-effort load of a YAML mapping; ``{}`` on absent/broken/non-mapping.
+
+    A missing or malformed config file must never wedge dispatch: the caller
+    simply finds no harness override and falls back to native, exactly as for
+    an unknown harness name.
+    """
     try:
-        proc = subprocess.Popen(  # noqa: S603 -- argv is a fixed list built above
-            cmd,
-            cwd=workspace if os.path.isdir(workspace) else None,
-            stdin=subprocess.DEVNULL,
-            stdout=log_f,
-            stderr=subprocess.STDOUT,
-            env=env,
-            start_new_session=True,
-            creationflags=subprocess.CREATE_NO_WINDOW if _IS_WINDOWS else 0,
+        if not path.is_file():
+            return {}
+        import yaml
+        with open(path, "r", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh) or {}
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:  # noqa: BLE001 - config errors are non-fatal
+        _log.warning("kanban: ignoring unreadable config %s (%s)", path, exc)
+        return {}
+
+
+def _profile_config_path(profile: Optional[str]) -> Optional[Path]:
+    """``<profile-home>/config.yaml`` for ``profile`` (``None`` if unresolvable)."""
+    if not profile:
+        return None
+    try:
+        from hermes_cli.profiles import get_profile_dir
+        return get_profile_dir(profile) / "config.yaml"
+    except Exception:
+        return None
+
+
+def _board_config_path(board: Optional[str]) -> Path:
+    """Optional per-board ``board.yaml`` (the board dir holds its kanban.db)."""
+    return kanban_db_path(board=board).parent / "board.yaml"
+
+
+def _kanban_config(profile: Optional[str], board: Optional[str]) -> dict:
+    """Effective ``kanban:`` config for ``(profile, board)``.
+
+    The board's ``board.yaml`` shallow-overlays the executor profile's
+    ``config.yaml``: scalar keys (``harness``) and per-backend ``harnesses.*``
+    params from the board win over the profile. Both sources are optional.
+    """
+    merged: dict = {}
+    for path in (_profile_config_path(profile), _board_config_path(board)):
+        if path is None:
+            continue
+        block = _read_yaml_mapping(path).get(_KANBAN_CONFIG_KEY)
+        if not isinstance(block, dict):
+            continue
+        for key, val in block.items():
+            if key == "harnesses" and isinstance(val, dict):
+                existing = merged.setdefault("harnesses", {})
+                if isinstance(existing, dict):
+                    existing.update(val)
+            else:
+                merged[key] = val
+    return merged
+
+
+def _config_harness_name(task: Task, board: Optional[str]) -> Optional[str]:
+    """Configured default backend name for ``task`` (board > profile), or None."""
+    cfg = _kanban_config(getattr(task, "assignee", None), board)
+    name = cfg.get("harness")
+    if not name:
+        return None
+    return str(name).strip() or None
+
+
+# --- cli-exec backend (run a CLI harness as a detached worker) --------------
+
+_CLI_PASS_PROMPT_MODES = ("stdin", "file-arg", "none")
+
+
+@dataclass(frozen=True)
+class CliExecConfig:
+    """Parameters for :class:`CliExecBackend`.
+
+    ``command`` is the harness CLI argv (e.g. ``["codex", "exec", "--model",
+    "gpt-5.4"]``). The compiled brief reaches it per ``pass_prompt``:
+
+    * ``stdin``    -> the brief file is the process's stdin (``codex exec … <
+      brief``, the shape codex/claude exec expect)
+    * ``file-arg`` -> the brief path is appended to ``command`` (``cli … brief``)
+    * ``none``     -> ``command`` only (the harness locates the brief itself)
+    """
+
+    command: tuple[str, ...]
+    prompt_file: str = ".hermes-task.md"
+    pass_prompt: str = "stdin"
+
+    @property
+    def binary(self) -> str:
+        return self.command[0]
+
+    @classmethod
+    def from_mapping(cls, data: Optional[dict]) -> "CliExecConfig":
+        if not isinstance(data, dict):
+            raise ValueError(
+                "cli-exec config missing or not a mapping; a task routed to the "
+                "cli-exec harness needs a kanban.harnesses.cli-exec block"
+            )
+        raw_cmd = data.get("command")
+        if isinstance(raw_cmd, str):
+            cmd = tuple(shlex.split(raw_cmd))
+        elif isinstance(raw_cmd, (list, tuple)):
+            cmd = tuple(str(p) for p in raw_cmd)
+        else:
+            cmd = ()
+        if not cmd:
+            raise ValueError("cli-exec config: 'command' must be a non-empty argv")
+        pass_prompt = str(data.get("pass_prompt", "stdin"))
+        if pass_prompt not in _CLI_PASS_PROMPT_MODES:
+            raise ValueError(
+                f"cli-exec config: pass_prompt {pass_prompt!r} not in "
+                f"{_CLI_PASS_PROMPT_MODES}"
+            )
+        return cls(
+            command=cmd,
+            prompt_file=str(data.get("prompt_file", ".hermes-task.md")),
+            pass_prompt=pass_prompt,
         )
-    except FileNotFoundError:
-        log_f.close()
-        raise RuntimeError(
-            "`hermes` executable not found on PATH. "
-            "Install Hermes Agent or activate its venv before running the kanban dispatcher."
-        )
-    # NOTE: we intentionally do NOT close log_f here — we want Popen's
-    # child process to keep writing after this function returns.  The
-    # handle is kept alive by the child's inheritance.  The parent's
-    # reference goes out of scope and is GC'd, but the OS-level FD stays
-    # open in the child until the child exits.
-    return proc.pid
+
+
+def _load_cli_exec_config(
+    profile: Optional[str], board: Optional[str]
+) -> CliExecConfig:
+    cfg = _kanban_config(profile, board)
+    harnesses = cfg.get("harnesses")
+    block = harnesses.get("cli-exec") if isinstance(harnesses, dict) else None
+    return CliExecConfig.from_mapping(block)
+
+
+class CliExecBackend:
+    """Run a configured CLI harness for a task as a detached worker process.
+
+    Non-interactive by design: the harness (``codex exec``, ``claude -p``, ...)
+    starts, runs to completion, and exits, with stdout/stderr teed to the task's
+    kanban log. Same launch shape as the native backend — a detached ``Popen``
+    (``start_new_session=True``) that outlives a dispatcher restart and whose pid
+    is returned for crash detection — but it runs the configured argv instead of
+    the in-tree ``hermes`` worker, and delivers the compiled brief on stdin or as
+    a file argument. No terminal multiplexer is involved: a one-shot exec needs
+    none, and the detached child already survives the dispatcher.
+
+    Parameters (command, prompt delivery) come from the executor profile's /
+    board's ``kanban.harnesses.cli-exec`` block — see :class:`CliExecConfig`.
+    Selecting this backend with no usable config, or with the harness binary
+    absent on PATH, fails loudly (recorded as a spawn failure) rather than
+    silently degrading.
+    """
+
+    name = "cli-exec"
+
+    def __init__(self, config_loader=None):
+        # Indirection so tests can inject a config without a profile on disk.
+        self._config_loader = config_loader or _load_cli_exec_config
+
+    def launch(self, ctx: SpawnContext) -> Optional[int]:
+        import subprocess
+
+        cfg = self._config_loader(ctx.profile, ctx.board)
+
+        # Dispatch precondition: the harness binary must be present on PATH, so
+        # a task is never half-started against a missing CLI.
+        if shutil.which(cfg.binary) is None:
+            raise RuntimeError(
+                f"cli-exec backend: harness binary {cfg.binary!r} not found on "
+                f"PATH for task {ctx.task.id}; cannot dispatch."
+            )
+
+        # Compile + persist the task brief into the worktree.
+        prompt_path = Path(ctx.workspace) / cfg.prompt_file
+        prompt_path.parent.mkdir(parents=True, exist_ok=True)
+        prompt_path.write_text(compile_task_prompt(ctx), encoding="utf-8")
+
+        argv = list(cfg.command)
+        stdin_f = None
+        if cfg.pass_prompt == "file-arg":
+            argv.append(str(prompt_path))
+        elif cfg.pass_prompt == "stdin":
+            # The brief file IS the child's stdin (codex/claude exec read it).
+            stdin_f = open(prompt_path, "rb")
+
+        # Use 'a' so a re-run on unblock appends rather than overwrites.
+        log_f = open(ctx.log_path, "ab")
+        try:
+            proc = subprocess.Popen(  # noqa: S603 -- argv is a configured list
+                argv,
+                cwd=ctx.workspace if os.path.isdir(ctx.workspace) else None,
+                stdin=stdin_f if stdin_f is not None else subprocess.DEVNULL,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                env=ctx.env,
+                start_new_session=True,
+                creationflags=subprocess.CREATE_NO_WINDOW if _IS_WINDOWS else 0,
+            )
+        except FileNotFoundError:
+            log_f.close()
+            if stdin_f is not None:
+                stdin_f.close()
+            raise RuntimeError(
+                f"cli-exec backend: failed to launch {cfg.binary!r} for task "
+                f"{ctx.task.id}."
+            )
+        # The child has dup'd the brief fd; release the parent's handle. The log
+        # handle is intentionally left open (as in the native backend) so the
+        # detached child keeps writing after this returns.
+        if stdin_f is not None:
+            stdin_f.close()
+        return proc.pid
+
+
+register_spawn_backend(CliExecBackend())
+
+
+def _default_spawn(
+    task: Task,
+    workspace: str,
+    *,
+    board: Optional[str] = None,
+) -> Optional[int]:
+    """Spawn a worker for ``task`` via its selected harness backend.
+
+    Thin orchestrator: assemble the harness-agnostic ``SpawnContext`` (profile,
+    pinned env, prompt, log path, resolved skills), pick the backend for the
+    task, and delegate the actual launch. Today every task resolves to the
+    ``hermes-native`` backend, which runs the in-tree ``hermes -p <profile>
+    chat -q`` worker — so the return contract is unchanged: the spawned child's
+    PID (so the dispatcher can detect crashes before the claim TTL expires), or
+    ``None``. The child's completion is still observed via the ``complete`` /
+    ``block`` transitions the worker writes itself; the PID check is a safety
+    net for crashes, OOM kills, and Ctrl+C.
+
+    ``board`` pins the child's kanban context to that board so workers cannot
+    accidentally see other boards (see ``_assemble_spawn_context``).
+    """
+    ctx = _assemble_spawn_context(task, workspace, board=board)
+    backend = _select_spawn_backend(task, board)
+    return backend.launch(ctx)
 
 
 # ---------------------------------------------------------------------------
