@@ -191,6 +191,7 @@ _FEISHU_DOC_UPLOAD_TYPES = {
 _MAX_TEXT_INJECT_BYTES = 100 * 1024
 _FEISHU_CONNECT_ATTEMPTS = 3
 _FEISHU_SEND_ATTEMPTS = 3
+_FEISHU_SEND_TIMEOUT = 30  # 单次发送超时（秒），防止线程无限期阻塞
 _FEISHU_APP_LOCK_SCOPE = "feishu-app-id"
 _DEFAULT_TEXT_BATCH_DELAY_SECONDS = 0.6
 _DEFAULT_TEXT_BATCH_MAX_MESSAGES = 8
@@ -4629,12 +4630,15 @@ class FeishuAdapter(BasePlatformAdapter):
         active_reply_to = reply_to
         for attempt in range(_FEISHU_SEND_ATTEMPTS):
             try:
-                response = await self._send_raw_message(
-                    chat_id=chat_id,
-                    msg_type=msg_type,
-                    payload=payload,
-                    reply_to=active_reply_to,
-                    metadata=metadata,
+                response = await asyncio.wait_for(
+                    self._send_raw_message(
+                        chat_id=chat_id,
+                        msg_type=msg_type,
+                        payload=payload,
+                        reply_to=active_reply_to,
+                        metadata=metadata,
+                    ),
+                    timeout=_FEISHU_SEND_TIMEOUT,
                 )
                 # If replying to a message failed because it was withdrawn or not found,
                 # fall back to posting a new message directly to the chat.
@@ -4658,12 +4662,15 @@ class FeishuAdapter(BasePlatformAdapter):
                             chat_id,
                         )
                         active_reply_to = None
-                        response = await self._send_raw_message(
-                            chat_id=chat_id,
-                            msg_type=msg_type,
-                            payload=payload,
-                            reply_to=None,
-                            metadata=metadata,
+                        response = await asyncio.wait_for(
+                            self._send_raw_message(
+                                chat_id=chat_id,
+                                msg_type=msg_type,
+                                payload=payload,
+                                reply_to=None,
+                                metadata=metadata,
+                            ),
+                            timeout=_FEISHU_SEND_TIMEOUT,
                         )
                 return response
             except Exception as exc:
