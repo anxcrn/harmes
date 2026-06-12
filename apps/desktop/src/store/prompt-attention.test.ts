@@ -40,8 +40,8 @@ describe('pending prompt attention', () => {
       context: normalizePromptContext({
         mesh_id: 'mesh-ko',
         org_id: 'org-studios',
-        requested_by: { display_name: 'Khristine', platform: 'discord', principal_id: 'principal-k' },
-        requested_via: 'Discord',
+        requested_by: { display_name: 'Khristine', platform: 'external-channel', principal_id: 'principal-k' },
+        requested_via: 'external-channel',
         target_audience: { kind: 'owner_admin' }
       }),
       description: 'dangerous command',
@@ -52,8 +52,8 @@ describe('pending prompt attention', () => {
       context: {
         meshId: 'mesh-ko',
         orgId: 'org-studios',
-        requestedBy: { displayName: 'Khristine', platform: 'discord', principalId: 'principal-k' },
-        requestedVia: 'Discord',
+        requestedBy: { displayName: 'Khristine', platform: 'external-channel', principalId: 'principal-k' },
+        requestedVia: 'external-channel',
         targetAudience: { kind: 'owner_admin' }
       },
       kind: 'approval',

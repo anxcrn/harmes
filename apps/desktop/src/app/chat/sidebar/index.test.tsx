@@ -94,10 +94,10 @@ describe('ChatSidebar prompt attention section', () => {
     const onResumeSession = vi.fn()
     $messagingSessions.set([
       session({
-        id: 'discord-session',
+        id: 'external-channel-session',
         last_active: 20,
-        source: 'discord',
-        title: 'Discord review'
+        source: 'external-channel',
+        title: 'External channel review'
       })
     ])
     setApprovalRequest({
@@ -105,24 +105,24 @@ describe('ChatSidebar prompt attention section', () => {
       context: {
         meshId: 'mesh-ko',
         orgId: 'org-studios',
-        requestedBy: { displayName: 'Khristine', platform: 'discord', principalId: 'principal-k' },
-        requestedVia: 'Discord',
+        requestedBy: { displayName: 'Khristine', platform: 'external-channel', principalId: 'principal-k' },
+        requestedVia: 'external-channel',
         targetAudience: { kind: 'owner_admin' }
       },
       description: 'dangerous command',
-      sessionId: 'discord-session'
+      sessionId: 'external-channel-session'
     })
 
     renderSidebar(onResumeSession)
 
     expect(screen.getByText('Needs input')).toBeTruthy()
-    expect(screen.getByText('Discord review')).toBeTruthy()
+    expect(screen.getByText('External channel review')).toBeTruthy()
     expect(screen.getByText('Approval')).toBeTruthy()
     expect(screen.getByText('For owner/admin')).toBeTruthy()
-    expect(screen.getByText('From Khristine via Discord · org-studios / mesh-ko')).toBeTruthy()
+    expect(screen.getByText('From Khristine via external-channel · org-studios / mesh-ko')).toBeTruthy()
 
-    fireEvent.click(screen.getByText('Discord review'))
+    fireEvent.click(screen.getByText('External channel review'))
 
-    expect(onResumeSession).toHaveBeenCalledWith('discord-session')
+    expect(onResumeSession).toHaveBeenCalledWith('external-channel-session')
   })
 })
