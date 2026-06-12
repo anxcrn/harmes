@@ -130,6 +130,29 @@ def _get_session_platform() -> str:
         return os.getenv("HERMES_SESSION_PLATFORM", "") or ""
 
 
+def _is_cron_session() -> bool:
+    """Return True when the current context is running under cron rules."""
+    try:
+        from gateway.session_context import get_session_env
+
+        return is_truthy_value(get_session_env("HERMES_CRON_SESSION", ""))
+    except Exception:
+        return env_var_enabled("HERMES_CRON_SESSION")
+
+
+def _is_context_cron_session() -> bool:
+    """Return True only when cron state is bound to the current ContextVar scope."""
+    try:
+        from gateway.session_context import _UNSET, _VAR_MAP
+
+        value = _VAR_MAP["HERMES_CRON_SESSION"].get()
+        if value is _UNSET:
+            return False
+        return is_truthy_value(value)
+    except Exception:
+        return False
+
+
 def _is_gateway_approval_context() -> bool:
     """True when this call is inside a gateway/API session.
 
@@ -137,17 +160,16 @@ def _is_gateway_approval_context() -> bool:
     Newer concurrent gateway paths bind HERMES_SESSION_PLATFORM via
     contextvars so approval mode does not depend on process-global flags.
 
-    Cron jobs are NEVER gateway-approval contexts even when they originate
-    from a gateway platform (cron binds HERMES_SESSION_PLATFORM via
-    contextvars for delivery routing). Cron approvals are governed by
-    ``approvals.cron_mode`` config, not interactive resolve — letting cron
-    fall through to the gateway branch would submit a pending approval
-    with no listener and block the job indefinitely.
+    Cron jobs are NEVER gateway-approval contexts. A context-local cron flag is
+    authoritative over stale process-global gateway markers, while live gateway
+    contextvars still suppress a leaked process-global cron marker.
     """
-    if env_var_enabled("HERMES_CRON_SESSION"):
+    if _is_context_cron_session():
         return False
     if env_var_enabled("HERMES_GATEWAY_SESSION"):
         return True
+    if _is_cron_session():
+        return False
     return bool(_get_session_platform())
 
 # Sensitive write targets that should trigger approval even when referenced
@@ -1080,7 +1102,7 @@ def check_dangerous_command(command: str, env_type: str,
 
     if not is_cli and not is_gateway:
         # Cron sessions: respect cron_mode config
-        if env_var_enabled("HERMES_CRON_SESSION"):
+        if _is_cron_session():
             if _get_cron_approval_mode() == "deny":
                 return {
                     "approved": False,
@@ -1317,7 +1339,7 @@ def check_all_command_guards(command: str, env_type: str,
     # flows, we do not block on approvals and we skip external guard work.
     if not is_cli and not is_gateway and not is_ask:
         # Cron sessions: respect cron_mode config
-        if env_var_enabled("HERMES_CRON_SESSION"):
+        if _is_cron_session():
             if _get_cron_approval_mode() == "deny":
                 # Run detection to get a description for the block message
                 is_dangerous, _pk, description = detect_dangerous_command(command)
@@ -1604,9 +1626,11 @@ def check_execute_code_guard(code: str, env_type: str) -> dict:
 
     is_gateway = _is_gateway_approval_context()
     is_ask = env_var_enabled("HERMES_EXEC_ASK")
+    is_cron = _is_cron_session()
 
-    # Cron: no user is present to approve arbitrary code.
-    if env_var_enabled("HERMES_CRON_SESSION"):
+    # Cron with no live approval surface: no user is present to approve
+    # arbitrary code. If a gateway/ask surface is active, let that win.
+    if is_cron and not is_gateway and not is_ask:
         if _get_cron_approval_mode() == "deny":
             return {
                 "approved": False,
