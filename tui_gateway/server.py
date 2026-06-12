@@ -3909,6 +3909,12 @@ def _(rid, params: dict) -> dict:
             target = found["id"]
         else:
             return _err(rid, 4007, "session not found")
+
+    tip = db.get_compression_tip(target)
+    if tip and tip != target:
+        target = tip
+        found = db.get_session(target) or found
+
     def _reuse_live_payload(sid: str, session: dict) -> dict:
         payload = _live_session_payload(
             sid,
