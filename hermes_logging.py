@@ -32,9 +32,21 @@ import logging
 import os
 import sys
 import threading
-from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Optional, Sequence
+
+# On Windows, stdlib ``RotatingFileHandler`` calls ``os.rename()`` in
+# ``doRollover()`` and fails with ``PermissionError [WinError 32]`` whenever
+# another thread in this process holds an append-mode handle — which is
+# essentially always in Hermes (gateway, agent loop, TTS, subagent RPC all
+# log concurrently), pinning ``agent.log`` at the 5 MiB threshold and
+# spamming stderr with a traceback on every emit. ``concurrent-log-handler``
+# swaps the rename for copy-then-truncate on Windows (works while the
+# source is open) and keeps the atomic rename on POSIX. Drop-in API
+# compatibility — aliasing lets every existing ``RotatingFileHandler``
+# reference in this module (the class declaration, the ``isinstance``
+# checks, the docstring) keep working unchanged. See #44873.
+from concurrent_log_handler import ConcurrentRotatingFileHandler as RotatingFileHandler  # noqa: E402
 
 from hermes_constants import get_config_path, get_hermes_home
 
@@ -384,6 +396,17 @@ class _ManagedRotatingFileHandler(RotatingFileHandler):
         from hermes_cli.config import is_managed
         self._managed = is_managed()
         super().__init__(*args, **kwargs)
+        # ConcurrentRotatingFileHandler forces ``delay=True`` upstream, so
+        # ``FileHandler._open()`` never runs and the file isn't created
+        # until the first emit. Managed-mode tests expect the file to
+        # exist right after handler init so ``_chmod_if_managed()`` has
+        # something to chmod — create it eagerly here.
+        if self._managed and not os.path.exists(self.baseFilename):
+            try:
+                open(self.baseFilename, "a", encoding="utf-8").close()  # noqa: PLW1514
+            except OSError:
+                pass
+            self._chmod_if_managed()
         # Snapshot the inode of the currently open stream so emit() can
         # detect external rotation without an extra fstat per write.
         self._stat_dev: Optional[int] = None
