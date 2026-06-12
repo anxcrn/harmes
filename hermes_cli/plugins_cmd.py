@@ -232,10 +232,19 @@ def _repo_name_from_url(url: str) -> str:
     return name
 
 
+def _manifest_file(plugin_dir: Path) -> Optional[Path]:
+    """Return the plugin manifest path if the directory contains one."""
+    for filename in ("plugin.yaml", "plugin.yml"):
+        manifest_file = plugin_dir / filename
+        if manifest_file.exists():
+            return manifest_file
+    return None
+
+
 def _read_manifest(plugin_dir: Path) -> dict:
-    """Read plugin.yaml and return the parsed dict, or empty dict."""
-    manifest_file = plugin_dir / "plugin.yaml"
-    if not manifest_file.exists():
+    """Read plugin.yaml/plugin.yml and return the parsed dict, or empty dict."""
+    manifest_file = _manifest_file(plugin_dir)
+    if manifest_file is None:
         return {}
     try:
         import yaml
@@ -243,7 +252,7 @@ def _read_manifest(plugin_dir: Path) -> dict:
         with open(manifest_file, encoding="utf-8") as f:
             return yaml.safe_load(f) or {}
     except Exception as e:
-        logger.warning("Failed to read plugin.yaml in %s: %s", plugin_dir, e)
+        logger.warning("Failed to read %s in %s: %s", manifest_file.name, plugin_dir, e)
         return {}
 
 
@@ -715,31 +724,44 @@ def _save_enabled_set(enabled: set) -> None:
     save_config(config)
 
 
+def _manifest_name(plugin_dir: Path) -> Optional[str]:
+    """Return the manifest ``name`` value for a plugin directory if present."""
+    manifest_name = _read_manifest(plugin_dir).get("name")
+    return manifest_name if isinstance(manifest_name, str) and manifest_name else None
+
+
 def _resolve_plugin_key(name: str) -> Optional[str]:
-    """Resolve a user-supplied plugin identifier to its canonical registry key.
-
-    Accepts either the bare manifest name (``nemo_relay``), the directory
-    name, or the full path-derived key (``observability/nemo_relay``) and
-    returns the canonical key the loader gates on (``manifest.key`` or, for a
-    flat plugin, the bare name). Returns ``None`` when no plugin matches.
-
-    This is the single normalization point so ``hermes plugins enable`` /
-    ``disable`` write the same key that ``PluginManager`` matches against —
-    nested category plugins (e.g. ``observability/nemo_relay``) included.
-    """
+    """Resolve a user-supplied plugin identifier to its canonical registry key."""
     entries = _discover_all_plugins()
-    # 1. Exact match on canonical key or manifest name — always unambiguous.
-    for entry in entries:
-        # entry = (name, version, description, source, dir_path, key)
-        if name == entry[5] or name == entry[0]:
-            return entry[5]
-    # 2. Fall back to a bare leaf-name match (e.g. "nemo_relay" ->
-    #    "observability/nemo_relay"), but only when it resolves to exactly one
-    #    plugin so we never silently pick the wrong same-named nested plugin.
-    leaf_matches = [entry[5] for entry in entries if name == entry[5].split("/")[-1]]
+
+    for entry_name, _version, _description, _source, dir_path, key in entries:
+        if name == key or name == entry_name:
+            return key
+
+    dir_matches = [
+        key
+        for _entry_name, _version, _description, _source, dir_path, key in entries
+        if name == Path(dir_path).name
+    ]
+    if len(dir_matches) == 1:
+        return dir_matches[0]
+
+    leaf_matches = [key for _name, _version, _description, _source, _dir_path, key in entries
+                    if name == key.split("/")[-1]]
     if len(leaf_matches) == 1:
         return leaf_matches[0]
     return None
+
+
+def _plugin_aliases(key: str) -> set[str]:
+    """Return legacy and canonical config aliases for a plugin key."""
+    aliases = {key, key.split("/")[-1]}
+    for entry_name, _version, _description, _source, dir_path, entry_key in _discover_all_plugins():
+        if entry_key == key:
+            aliases.add(entry_name)
+            aliases.add(Path(dir_path).name)
+            break
+    return {alias for alias in aliases if alias}
 
 
 def cmd_enable(name: str) -> None:
@@ -747,30 +769,30 @@ def cmd_enable(name: str) -> None:
     from rich.console import Console
 
     console = Console()
-    # Discover the plugin — check installed (user) AND bundled, including
-    # nested category plugins — and normalize to its canonical registry key.
-    key = _resolve_plugin_key(name)
-    if key is None:
+    plugin_key = _resolve_plugin_key(name)
+    if plugin_key is None:
         console.print(f"[red]Plugin '{name}' is not installed or bundled.[/red]")
         sys.exit(1)
 
     enabled = _get_enabled_set()
     disabled = _get_disabled_set()
+    aliases = _plugin_aliases(plugin_key)
 
-    if key in enabled and key not in disabled:
-        console.print(f"[dim]Plugin '{key}' is already enabled.[/dim]")
+    if (
+        plugin_key in enabled
+        and aliases.isdisjoint(disabled)
+        and (name == plugin_key or name not in enabled)
+    ):
+        console.print(f"[dim]Plugin '{plugin_key}' is already enabled.[/dim]")
         return
 
-    enabled.add(key)
-    disabled.discard(key)
-    # Drop any legacy bare-name entry so the two don't drift out of sync.
-    bare = key.split("/")[-1]
-    if bare != key:
-        disabled.discard(bare)
+    enabled.difference_update(aliases)
+    enabled.add(plugin_key)
+    disabled.difference_update(aliases)
     _save_enabled_set(enabled)
     _save_disabled_set(disabled)
     console.print(
-        f"[green]✓[/green] Plugin [bold]{key}[/bold] enabled. "
+        f"[green]✓[/green] Plugin [bold]{plugin_key}[/bold] enabled. "
         "Takes effect on next session."
     )
 
@@ -780,35 +802,36 @@ def cmd_disable(name: str) -> None:
     from rich.console import Console
 
     console = Console()
-    key = _resolve_plugin_key(name)
-    if key is None:
+    plugin_key = _resolve_plugin_key(name)
+    if plugin_key is None:
         console.print(f"[red]Plugin '{name}' is not installed or bundled.[/red]")
         sys.exit(1)
 
     enabled = _get_enabled_set()
     disabled = _get_disabled_set()
+    aliases = _plugin_aliases(plugin_key)
 
-    if key not in enabled and key in disabled:
-        console.print(f"[dim]Plugin '{key}' is already disabled.[/dim]")
+    if (
+        aliases.isdisjoint(enabled)
+        and plugin_key in disabled
+        and (name == plugin_key or name not in disabled)
+    ):
+        console.print(f"[dim]Plugin '{plugin_key}' is already disabled.[/dim]")
         return
 
-    enabled.discard(key)
-    # Drop any legacy bare-name entry from the allow-list too, so a stale
-    # bare name can't keep a nested plugin loading after an explicit disable.
-    bare = key.split("/")[-1]
-    if bare != key:
-        enabled.discard(bare)
-    disabled.add(key)
+    enabled.difference_update(aliases)
+    disabled.difference_update(aliases)
+    disabled.add(plugin_key)
     _save_enabled_set(enabled)
     _save_disabled_set(disabled)
     console.print(
-        f"[yellow]\u2298[/yellow] Plugin [bold]{key}[/bold] disabled. "
+        f"[yellow]\u2298[/yellow] Plugin [bold]{plugin_key}[/bold] disabled. "
         "Takes effect on next session."
     )
 
 
 def _plugin_exists(name: str) -> bool:
-    """Return True if a plugin with *name* (bare name or key) exists."""
+    """Return True if a plugin with *name* is installed (user) or bundled."""
     return _resolve_plugin_key(name) is not None
 
 
@@ -1612,8 +1635,14 @@ def _get_plugin_toolset_key(name: str) -> Optional[str]:
         for base in (get_bundled_plugins_dir(), _plugins_dir()):
             if not base.is_dir():
                 continue
-            candidate = base / name
-            if candidate.is_dir():
+            candidates = []
+            direct = base / name
+            if direct.is_dir():
+                candidates.append(direct)
+            for child in base.iterdir():
+                if child.is_dir() and child not in candidates and _manifest_name(child) == name:
+                    candidates.append(child)
+            for candidate in candidates:
                 manifest = _read_manifest(candidate)
                 for tool_name in manifest.get("provides_tools") or []:
                     entry = registry.get_entry(tool_name)
@@ -1669,31 +1698,43 @@ def dashboard_set_agent_plugin_enabled(name: str, *, enabled: bool) -> dict[str,
     For plugins that provide tools (toolsets), also toggles the toolset in
     ``platform_toolsets`` so the agent actually sees the tools in sessions.
     """
-    if not _plugin_exists(name):
+    plugin_key = _resolve_plugin_key(name)
+    if plugin_key is None:
         return {"ok": False, "error": f"Plugin '{name}' is not installed or bundled."}
 
     en = _get_enabled_set()
     dis = _get_disabled_set()
+    aliases = _plugin_aliases(plugin_key)
 
     if enabled:
-        if name in en and name not in dis:
-            return {"ok": True, "name": name, "unchanged": True}
-        en.add(name)
-        dis.discard(name)
+        if (
+            plugin_key in en
+            and aliases.isdisjoint(dis)
+            and (name == plugin_key or name not in en)
+        ):
+            return {"ok": True, "name": plugin_key, "unchanged": True}
+        en.difference_update(aliases)
+        en.add(plugin_key)
+        dis.difference_update(aliases)
         _save_enabled_set(en)
         _save_disabled_set(dis)
-        _toggle_plugin_toolset(name, enable=True)
-        return {"ok": True, "name": name, "unchanged": False}
+        _toggle_plugin_toolset(plugin_key, enable=True)
+        return {"ok": True, "name": plugin_key, "unchanged": False}
 
-    if name not in en and name in dis:
-        return {"ok": True, "name": name, "unchanged": True}
+    if (
+        aliases.isdisjoint(en)
+        and plugin_key in dis
+        and (name == plugin_key or name not in dis)
+    ):
+        return {"ok": True, "name": plugin_key, "unchanged": True}
 
-    en.discard(name)
-    dis.add(name)
+    en.difference_update(aliases)
+    dis.difference_update(aliases)
+    dis.add(plugin_key)
     _save_enabled_set(en)
     _save_disabled_set(dis)
-    _toggle_plugin_toolset(name, enable=False)
-    return {"ok": True, "name": name, "unchanged": False}
+    _toggle_plugin_toolset(plugin_key, enable=False)
+    return {"ok": True, "name": plugin_key, "unchanged": False}
 
 
 def _user_installed_plugin_dir(name: str) -> Optional[Path]:
