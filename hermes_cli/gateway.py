@@ -2754,6 +2754,30 @@ def _get_restart_drain_timeout() -> float:
     return parse_restart_drain_timeout(raw)
 
 
+def _schedule_vault_runtime_smoke(delay_seconds: float = 8.0) -> None:
+    """Run the vault-backed runtime smoke test shortly after a restart.
+
+    The smoke script never prints secret values. It writes a local log and
+    exits non-zero on failure so watchdog/cron can alert separately.
+    """
+    script = get_hermes_home() / "scripts" / "hermes_vault_runtime_smoke.py"
+    if not script.exists():
+        return
+    log_path = get_hermes_home() / "logs" / "vault_runtime_smoke.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        log = open(log_path, "ab")
+        subprocess.Popen(
+            [sys.executable, str(script), "--delay", str(delay_seconds)],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        print(f"↻ Scheduled post-restart vault smoke test → {log_path}")
+    except Exception as exc:
+        print(f"⚠ Could not schedule post-restart vault smoke test: {exc.__class__.__name__}")
+
+
 def systemd_install(
     force: bool = False,
     system: bool = False,
@@ -2969,6 +2993,7 @@ def systemd_restart(system: bool = False):
             )
             return
         _wait_for_systemd_service_restart(system=system, previous_pid=pid)
+        _schedule_vault_runtime_smoke()
         return
 
     if _recover_pending_systemd_restart(system=system, previous_pid=pid):
@@ -2999,6 +3024,7 @@ def systemd_restart(system: bool = False):
         )
         return
     _wait_for_systemd_service_restart(system=system, previous_pid=pid)
+    _schedule_vault_runtime_smoke()
 
 
 def systemd_status(deep: bool = False, system: bool = False, full: bool = False):
@@ -3666,6 +3692,7 @@ def launchd_restart():
         pid = get_running_pid()
         if pid is not None and _request_gateway_self_restart(pid):
             print("✓ Service restart requested")
+            _schedule_vault_runtime_smoke(delay_seconds=15.0)
             return
         if pid is not None:
             try:
@@ -3680,6 +3707,7 @@ def launchd_restart():
                     )
         subprocess.run(["launchctl", "kickstart", "-k", target], check=True, timeout=90)
         print("✓ Service restarted")
+        _schedule_vault_runtime_smoke()
     except subprocess.CalledProcessError as e:
         if not _launchd_error_indicates_unloaded(e):
             # Not a "job unloaded" code. If the domain is fundamentally
@@ -3705,6 +3733,7 @@ def launchd_restart():
             _launchd_fallback_to_detached(f"launchctl exit {e2.returncode}")
             return
         print("✓ Service restarted")
+        _schedule_vault_runtime_smoke()
 
 
 def launchd_status(deep: bool = False):
