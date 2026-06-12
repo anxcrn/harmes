@@ -54,7 +54,8 @@ _TAPBACK_REMOVED = {
     3003: "laugh", 3004: "emphasize", 3005: "question",
 }
 
-# Webhook event types that carry user messages
+# Webhook event types that may carry user messages. The adapter only subscribes
+# to new-message by default; this broader set filters out non-message webhooks.
 _MESSAGE_EVENTS = {"new-message", "message", "updated-message"}
 
 # Log redaction patterns
@@ -126,6 +127,24 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         )
         if not str(self.webhook_path).startswith("/"):
             self.webhook_path = f"/{self.webhook_path}"
+        webhook_events = (
+            extra.get("webhook_events")
+            or os.getenv("BLUEBUBBLES_WEBHOOK_EVENTS")
+            or ["new-message"]
+        )
+        if isinstance(webhook_events, str):
+            webhook_events = [
+                event.strip()
+                for event in webhook_events.split(",")
+                if event.strip()
+            ]
+        elif not isinstance(webhook_events, (list, tuple, set)):
+            webhook_events = ["new-message"]
+        self.webhook_events = tuple(
+            event.strip()
+            for event in webhook_events
+            if isinstance(event, str) and event.strip()
+        ) or ("new-message",)
         self.send_read_receipts = bool(extra.get("send_read_receipts", True))
         self.client: Optional[httpx.AsyncClient] = None
         self._runner = None
@@ -278,19 +297,53 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             return False
 
         webhook_url = self._webhook_register_url
+        desired_events = list(self.webhook_events)
 
         # Crash resilience — reuse an existing registration if present
         existing = await self._find_registered_webhooks(webhook_url)
         if existing:
-            logger.info(
-                "[bluebubbles] webhook already registered: %s",
-                self._webhook_register_url_for_log,
-            )
-            return True
+            reusable = []
+            stale = []
+            for wh in existing:
+                events = wh.get("events") or []
+                if (
+                    set(events) == set(desired_events)
+                    and len(events) == len(desired_events)
+                ):
+                    reusable.append(wh)
+                else:
+                    stale.append(wh)
+
+            for wh in stale:
+                wh_id = wh.get("id")
+                if not wh_id:
+                    continue
+                try:
+                    res = await self.client.delete(
+                        self._api_url(f"/api/v1/webhook/{wh_id}")
+                    )
+                    res.raise_for_status()
+                    logger.info(
+                        "[bluebubbles] removed stale webhook registration: %s",
+                        self._webhook_register_url_for_log,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "[bluebubbles] failed to remove stale webhook registration: %s",
+                        exc,
+                    )
+                    return False
+
+            if reusable:
+                logger.info(
+                    "[bluebubbles] webhook already registered: %s",
+                    self._webhook_register_url_for_log,
+                )
+                return True
 
         payload = {
             "url": webhook_url,
-            "events": ["new-message", "updated-message"],
+            "events": desired_events,
         }
 
         try:
@@ -315,6 +368,28 @@ class BlueBubblesAdapter(BasePlatformAdapter):
                 exc,
             )
             return False
+
+    @staticmethod
+    def _canonical_inbound_chat_id(
+        chat_guid: Optional[str],
+        chat_identifier: Optional[str],
+        sender: Optional[str],
+        is_group: bool,
+    ) -> Optional[str]:
+        """Return the stable Hermes session key for an inbound BlueBubbles chat."""
+        if is_group:
+            return chat_guid or chat_identifier or sender
+
+        for candidate in (chat_identifier, sender):
+            if candidate and ";" not in candidate:
+                return candidate
+
+        if chat_guid and ";-;" in chat_guid:
+            identifier = chat_guid.rsplit(";-;", 1)[-1].strip()
+            if identifier:
+                return identifier
+
+        return chat_guid or chat_identifier or sender
 
     async def _unregister_webhook(self) -> bool:
         """Unregister this webhook URL from the BlueBubbles server.
@@ -822,6 +897,9 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         # Only process message events; silently acknowledge everything else
         if event_type and event_type not in _MESSAGE_EVENTS:
             return web.Response(text="ok")
+        allowed_events = set(self.webhook_events) | {"message"}
+        if event_type and event_type not in allowed_events:
+            return web.Response(text="ok")
 
         record = self._extract_payload_record(payload) or {}
         is_from_me = bool(
@@ -919,15 +997,20 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         if not sender or not (chat_guid or chat_identifier) or not text:
             return web.json_response({"error": "missing message fields"}, status=400)
 
-        session_chat_id = chat_guid or chat_identifier
         is_group = bool(record.get("isGroup")) or (";+;" in (chat_guid or ""))
+        session_chat_id = self._canonical_inbound_chat_id(
+            chat_guid=chat_guid,
+            chat_identifier=chat_identifier,
+            sender=sender,
+            is_group=is_group,
+        )
         source = self.build_source(
             chat_id=session_chat_id,
             chat_name=chat_identifier or sender,
             chat_type="group" if is_group else "dm",
             user_id=sender,
             user_name=sender,
-            chat_id_alt=chat_identifier,
+            chat_id_alt=chat_guid if session_chat_id != chat_guid else chat_identifier,
         )
         event = MessageEvent(
             text=text,
