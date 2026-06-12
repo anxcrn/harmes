@@ -22,7 +22,13 @@ import { setClarifyRequest } from '@/store/clarify'
 import { $gateway } from '@/store/gateway'
 import { notify } from '@/store/notifications'
 import { requestDesktopOnboarding } from '@/store/onboarding'
-import { clearAllPrompts, setApprovalRequest, setSecretRequest, setSudoRequest } from '@/store/prompts'
+import {
+  clearAllPrompts,
+  normalizePromptContext,
+  setApprovalRequest,
+  setSecretRequest,
+  setSudoRequest
+} from '@/store/prompts'
 import {
   setCurrentBranch,
   setCurrentCwd,
@@ -677,9 +683,11 @@ export function useMessageStream({
     (event: RpcEvent) => {
       const payload = event.payload as GatewayEventPayload | undefined
       const explicitSid = event.session_id || ''
+
       if (!explicitSid && gatewayEventRequiresSessionId(event.type)) {
         return
       }
+
       const sessionId = explicitSid || activeSessionIdRef.current
       const isActiveEvent = !!sessionId && sessionId === activeSessionIdRef.current
 
@@ -913,6 +921,7 @@ export function useMessageStream({
             requestId,
             question,
             choices: Array.isArray(payload?.choices) ? payload!.choices!.filter(c => typeof c === 'string') : null,
+            context: normalizePromptContext(payload, { targetAudience: { kind: 'originator' } }),
             sessionId: sessionId ?? null
           })
 
@@ -936,6 +945,7 @@ export function useMessageStream({
           // false only when a tirith warning forbids it; backend omits the field otherwise.
           allowPermanent: payload?.allow_permanent !== false,
           command: typeof payload?.command === 'string' ? payload.command : '',
+          context: normalizePromptContext(payload, { targetAudience: { kind: 'owner_admin' } }),
           description: typeof payload?.description === 'string' ? payload.description : 'dangerous command',
           sessionId: sessionId ?? null
         })
@@ -949,7 +959,11 @@ export function useMessageStream({
         const requestId = typeof payload?.request_id === 'string' ? payload.request_id : ''
 
         if (requestId) {
-          setSudoRequest({ requestId, sessionId: sessionId ?? null })
+          setSudoRequest({
+            requestId,
+            context: normalizePromptContext(payload, { targetAudience: { kind: 'owner_admin' } }),
+            sessionId: sessionId ?? null
+          })
 
           if (sessionId) {
             updateSessionState(sessionId, state => ({ ...state, needsInput: true }))
@@ -963,6 +977,7 @@ export function useMessageStream({
         if (requestId) {
           setSecretRequest({
             requestId,
+            context: normalizePromptContext(payload, { targetAudience: { kind: 'owner_admin' } }),
             envVar: typeof payload?.env_var === 'string' ? payload.env_var : '',
             prompt: typeof payload?.prompt === 'string' ? payload.prompt : '',
             sessionId: sessionId ?? null
