@@ -3115,12 +3115,14 @@ def _resolve_single_provider(
 
     Uses the existing provider resolution infrastructure where possible.
     """
-    # Reuse resolve_provider_client which handles provider→client mapping
-    client, resolved_model = resolve_provider_client(
+    # Reuse resolve_provider_client which handles provider→client mapping.
+    # Fallback-chain entries use base_url/api_key field names, but this
+    # resolver's endpoint override contract is explicit_*.
+    client, _ = resolve_provider_client(
         provider=provider,
         model=model,
-        base_url=base_url,
-        api_key=api_key,
+        explicit_base_url=base_url,
+        explicit_api_key=api_key,
     )
     return client
 
