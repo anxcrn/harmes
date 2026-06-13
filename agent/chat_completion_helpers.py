@@ -32,6 +32,7 @@ from agent.model_metadata import is_local_endpoint
 from agent.message_sanitization import (
     _sanitize_surrogates,
     _repair_tool_call_arguments,
+    INVALID_TOOL_ARGUMENTS_ERROR_KEY,
 )
 from tools.terminal_tool import is_persistent_env
 from utils import base_url_host_matches, base_url_hostname, env_int
@@ -2003,6 +2004,7 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
         full_content = "".join(content_parts) or None
         mock_tool_calls = None
         has_truncated_tool_args = False
+        has_invalid_tool_args_sentinel = False
         if tool_calls_acc:
             mock_tool_calls = []
             for idx in sorted(tool_calls_acc):
@@ -2024,6 +2026,17 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                         if repaired != "{}":
                             # Successfully repaired — use the fixed args
                             arguments = repaired
+                            try:
+                                repaired_obj = json.loads(repaired)
+                            except json.JSONDecodeError:
+                                repaired_obj = None
+                            if (
+                                isinstance(repaired_obj, dict)
+                                and INVALID_TOOL_ARGUMENTS_ERROR_KEY in repaired_obj
+                            ):
+                                has_invalid_tool_args_sentinel = True
+                                if finish_reason is None:
+                                    has_truncated_tool_args = True
                         else:
                             # Unrepairable — flag for truncation handling
                             has_truncated_tool_args = True
@@ -2106,6 +2119,8 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
         effective_finish_reason = finish_reason or "stop"
         if has_truncated_tool_args:
             effective_finish_reason = "length"
+        if has_invalid_tool_args_sentinel:
+            effective_finish_reason = "stop"
 
         full_reasoning = "".join(reasoning_parts) or None
         mock_message = SimpleNamespace(
