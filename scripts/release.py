@@ -51,6 +51,7 @@ AUTHOR_MAP = {
     "adalsteinnhelgason@users.noreply.github.com": "AIalliAI",
     "zhang.hz6666@gmail.com": "HaozheZhang6",
     "barronlroth@gmail.com": "barronlroth",
+    "jeevesassistant00@gmail.com": "jeeves-assistant",
     "ondrej.drapalik@gmail.com": "OndrejDrapalik",
     "tomasz.panek@gmail.com": "tomekpanek",
     "philipadsouza@gmail.com": "PhilipAD",
