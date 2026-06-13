@@ -4534,6 +4534,9 @@ def test_session_create_close_race_does_not_orphan_worker(monkeypatch):
     )
     assert resp.get("result"), f"got error: {resp.get('error')}"
     sid = resp["result"]["session_id"]
+    # Capture the ready event now — session.close pops _sessions[sid], and we
+    # need it later to wait for the build thread to fully drain.
+    build_done = server._sessions[sid]["agent_ready"]
     assert build_entered.wait(timeout=1.0), "deferred build did not start"
 
     # Wait until the (deferred) build thread has actually entered
@@ -4560,13 +4563,12 @@ def test_session_create_close_race_does_not_orphan_worker(monkeypatch):
     # worker it just allocated + unregister the notify.
     release_build.set()
 
-    # Give the build thread a moment to run through its finally.
-    for _ in range(100):
-        if closed_workers:
-            break
-        import time
-
-        time.sleep(0.02)
+    # Wait for the build thread to run all the way through its finally block
+    # (ready is set as its last statement, after the orphan unregister). This
+    # both makes the assertions below deterministic and prevents the thread
+    # from outliving this test — a leftover thread would fire its unregister
+    # into the NEXT test's monkeypatched recorder and fail it spuriously.
+    assert build_done.wait(timeout=5.0), "build thread did not finish"
 
     assert (
         len(closed_workers) == 1
@@ -4632,18 +4634,20 @@ def test_session_create_no_race_keeps_worker_alive(monkeypatch):
         }
     )
     sid = resp["result"]["session_id"]
+    key = resp["result"]["stored_session_id"]
 
     # Wait for the build to finish (ready event inside session dict).
     session = server._sessions[sid]
     session["agent_ready"].wait(timeout=2.0)
 
-    # Build finished without a close race — nothing should have been
-    # cleaned up by the orphan check.
+    # Build finished without a close race — nothing of OURS should have been
+    # cleaned up by the orphan check. Assert on this session's key (not an
+    # empty list) so a straggler thread from another test can't fail us.
     assert (
-        closed_workers == []
+        key not in closed_workers
     ), f"build thread closed its own worker despite no race: {closed_workers}"
     assert (
-        unregistered_keys == []
+        key not in unregistered_keys
     ), f"build thread unregistered its own notify despite no race: {unregistered_keys}"
 
     # Session should have the live worker installed.
