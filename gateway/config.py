@@ -164,6 +164,8 @@ class Platform(Enum):
     BLUEBUBBLES = "bluebubbles"
     QQBOT = "qqbot"
     YUANBAO = "yuanbao"
+    NOSTR = "nostr"
+
     @classmethod
     def _missing_(cls, value):
         """Accept unknown platform names only for known plugin adapters.
@@ -488,6 +490,7 @@ _PLATFORM_CONNECTED_CHECKERS: dict[Platform, Callable[[PlatformConfig], bool]] =
     Platform.YUANBAO: lambda cfg: bool(
         cfg.extra.get("app_id") and cfg.extra.get("app_secret")
     ),
+    Platform.NOSTR: lambda cfg: bool(cfg.token and cfg.extra.get("relays")),
     Platform.DINGTALK: lambda cfg: bool(
         (cfg.extra.get("client_id") or os.getenv("DINGTALK_CLIENT_ID"))
         and (cfg.extra.get("client_secret") or os.getenv("DINGTALK_CLIENT_SECRET"))
@@ -1183,6 +1186,18 @@ def load_gateway_config() -> GatewayConfig:
                     if isinstance(gaf, list):
                         gaf = ",".join(str(v) for v in gaf)
                     os.environ["WHATSAPP_GROUP_ALLOWED_USERS"] = str(gaf)
+
+            # Nostr settings → env vars (env vars take precedence). Nostr is
+            # DM-only (NIP-17), so the only allowlist is allow_from → the npub
+            # allowlist the authz layer reads (NOSTR_ALLOWED_NPUBS). Use "*" to
+            # allow all. Mirrors the whatsapp/telegram allow_from bridge.
+            nostr_cfg = yaml_cfg.get("nostr", {})
+            if isinstance(nostr_cfg, dict):
+                af = nostr_cfg.get("allow_from")
+                if af is not None and not os.getenv("NOSTR_ALLOWED_NPUBS"):
+                    if isinstance(af, list):
+                        af = ",".join(str(v) for v in af)
+                    os.environ["NOSTR_ALLOWED_NPUBS"] = str(af)
 
             # Signal settings → env vars (env vars take precedence)
             signal_cfg = yaml_cfg.get("signal", {})
@@ -1992,6 +2007,44 @@ def _apply_env_overrides(config: GatewayConfig) -> None:
         yuanbao_group_allow_from = os.getenv("YUANBAO_GROUP_ALLOW_FROM")
         if yuanbao_group_allow_from:
             extra["group_allow_from"] = yuanbao_group_allow_from
+
+    # Nostr
+    nostr_privkey = os.getenv("NOSTR_PRIVATE_KEY")
+    nostr_relays = os.getenv("NOSTR_RELAYS", "")
+    if nostr_privkey and nostr_relays:
+        if Platform.NOSTR not in config.platforms:
+            config.platforms[Platform.NOSTR] = PlatformConfig()
+        config.platforms[Platform.NOSTR].enabled = True
+        config.platforms[Platform.NOSTR].token = nostr_privkey
+        config.platforms[Platform.NOSTR].extra["relays"] = nostr_relays
+        for _env_key, _extra_key in (
+            ("NOSTR_BOT_NAME", "name"),
+            ("NOSTR_BOT_ABOUT", "about"),
+            ("NOSTR_BOT_PICTURE", "picture"),
+            ("NOSTR_NIP05", "nip05"),
+            ("NOSTR_LUD16", "lud16"),
+            ("NOSTR_BOT_WEBSITE", "website"),
+            ("NOSTR_EXPIRATION_MINUTES", "expiration_minutes"),
+            ("NOSTR_LOOKBACK_MINUTES", "lookback_minutes"),
+        ):
+            _val = os.getenv(_env_key, "").strip()
+            if _val:
+                config.platforms[Platform.NOSTR].extra[_extra_key] = _val
+    nostr_home = os.getenv("NOSTR_HOME_CHANNEL")
+    if nostr_home and Platform.NOSTR in config.platforms:
+        from gateway.platforms.nostr import parse_pubkey as _parse_nostr_pubkey
+        pk = _parse_nostr_pubkey(nostr_home)
+        if pk is None:
+            import logging as _logging
+            _logging.getLogger(__name__).warning(
+                "Nostr: NOSTR_HOME_CHANNEL is not a valid npub or hex pubkey — ignoring"
+            )
+        else:
+            config.platforms[Platform.NOSTR].home_channel = HomeChannel(
+                platform=Platform.NOSTR,
+                chat_id=pk.to_hex(),
+                name=os.getenv("NOSTR_HOME_CHANNEL_NAME", "Owner"),
+            )
 
     # Session settings
     idle_minutes = os.getenv("SESSION_IDLE_MINUTES")
