@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import threading
+from contextlib import contextmanager
 
 # fcntl is Unix-only; on Windows use msvcrt for file locking
 try:
@@ -190,10 +191,11 @@ def _get_parallel_pool(max_workers: Optional[int]) -> concurrent.futures.ThreadP
 def _get_sequential_pool() -> concurrent.futures.ThreadPoolExecutor:
     """Return (or create) the persistent single-thread sequential pool.
 
-    A single worker guarantees env-mutating jobs never overlap, even
-    across ticks: a job queued by a newer tick waits for the previous tick's
-    sequential jobs to finish rather than corrupting their os.environ
-    state.
+    A single worker guarantees env-mutating jobs never overlap each
+    other, even across ticks: a job queued by a newer tick waits for the
+    previous tick's sequential jobs to finish rather than corrupting their
+    os.environ state.  Exclusion against the PARALLEL pool is not
+    this pool's job — that is _env_gate, acquired inside the worker.
     """
     global _sequential_pool
     if _sequential_pool is None:
@@ -202,6 +204,65 @@ def _get_sequential_pool() -> concurrent.futures.ThreadPoolExecutor:
             thread_name_prefix="cron-seq",
         )
     return _sequential_pool
+
+
+class _EnvMutationGate:
+    """Reader-writer gate isolating env-mutating cron jobs from parallel ones.
+
+    The single-thread sequential pool serializes workdir jobs against
+    EACH OTHER, but says nothing about the parallel pool: a workdir job
+    mutating os.environ["TERMINAL_CWD"] must not overlap a parallel job
+    that reads that same process-global state mid-run (.env loading,
+    config.yaml resolution, terminal/file tool cwd).
+
+    Parallel jobs hold the gate in shared mode for their entire run; workdir
+    jobs hold it exclusively. Acquisition happens inside the worker
+    threads, so tick() dispatch stays fire-and-forget and the ticker thread
+    never blocks. Exclusive acquisition has priority: once an env-mutating job
+    is waiting, new parallel jobs queue behind it rather than starving it.
+    The cost is that a due workdir job stalls behind in-flight
+    parallel jobs (and holds back new ones) until they drain — correctness
+    over throughput.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._shared_count = 0
+        self._exclusive_held = False
+        self._exclusive_waiting = 0
+
+    @contextmanager
+    def shared(self):
+        with self._cond:
+            while self._exclusive_held or self._exclusive_waiting:
+                self._cond.wait()
+            self._shared_count += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._shared_count -= 1
+                self._cond.notify_all()
+
+    @contextmanager
+    def exclusive(self):
+        with self._cond:
+            self._exclusive_waiting += 1
+            try:
+                while self._exclusive_held or self._shared_count:
+                    self._cond.wait()
+            finally:
+                self._exclusive_waiting -= 1
+            self._exclusive_held = True
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._exclusive_held = False
+                self._cond.notify_all()
+
+
+_env_gate = _EnvMutationGate()
 
 
 def _shutdown_parallel_pool() -> None:
@@ -233,6 +294,34 @@ def _get_lock_paths() -> tuple[Path, Path]:
     hermes_home = _get_hermes_home()
     lock_dir = hermes_home / "cron"
     return lock_dir, lock_dir / ".tick.lock"
+
+
+def _gateway_scheduler_owner_active() -> bool:
+    """Return True when a gateway process owns the scheduler for this profile.
+
+    The gateway runtime lock is per-HERMES_HOME (i.e. per profile), held for
+    the live gateway's lifetime and released by the OS if that process dies, so
+    a stale lock never lingers. When it is held, the launchd/systemd-managed
+    gateway is the authoritative scheduler owner for the profile.
+
+    This is the ownership signal the ``.tick.lock`` does not provide: the tick
+    lock only gives at-most-once execution, but says nothing about *which*
+    process runs the job. On macOS that distinction is part of the security
+    model — TCC / Full Disk Access provenance depends on the executing process
+    ancestry — so a non-authoritative ticker (e.g. a Desktop dashboard backend)
+    must defer to the gateway rather than run jobs from the wrong ancestry.
+    """
+    try:
+        from gateway.status import is_gateway_runtime_lock_active
+        return is_gateway_runtime_lock_active()
+    except Exception:
+        # If the ownership signal is unavailable, fail open: behave as before
+        # (no owner detected) rather than blocking the only available ticker.
+        logger.debug(
+            "gateway scheduler-owner check failed; assuming no owner",
+            exc_info=True,
+        )
+        return False
 
 
 def _resolve_origin(job: dict) -> Optional[dict]:
@@ -1141,6 +1230,9 @@ def _build_job_prompt(job: dict, prerun_script: Optional[tuple] = None) -> str:
         "Never combine [SILENT] with content — either report your "
         "findings normally, or say [SILENT] and nothing more.]\n\n"
     )
+    # Keep the pre-hint body separate: the skills path below quotes it as the
+    # user's instruction, and the hint must not be mislabeled as user text.
+    body = prompt
     prompt = cron_hint + prompt
     if skills is None:
         legacy = job.get("skill")
@@ -1228,9 +1320,9 @@ def _build_job_prompt(job: dict, prerun_script: Optional[tuple] = None) -> str:
         )
         parts.insert(0, notice)
 
-    if prompt:
-        parts.extend(["", f"The user has provided the following instruction alongside the skill invocation: {prompt}"])
-    return _scan_assembled_cron_prompt("\n".join(parts), job, has_skills=True)
+    if body:
+        parts.extend(["", f"The user has provided the following instruction alongside the skill invocation: {body}"])
+    return _scan_assembled_cron_prompt(cron_hint + "\n".join(parts), job, has_skills=True)
 
 
 def _scan_assembled_cron_prompt(
@@ -1491,14 +1583,19 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
 
     agent = None
 
-    # Mark this as a cron session so the approval system can apply cron_mode.
-    # This env var is process-wide and persists for the lifetime of the
-    # scheduler process — every job this process runs is a cron job.
-    os.environ["HERMES_CRON_SESSION"] = "1"
-
     # Use ContextVars for per-job session/delivery state so parallel jobs
     # don't clobber each other's targets (os.environ is process-global).
     from gateway.session_context import set_session_vars, clear_session_vars, _VAR_MAP
+
+    # Mark this context as a cron session so the approval system can apply
+    # cron_mode. A contextvar, NOT os.environ: the gateway runs tick() inside
+    # the same process that serves live chats, and a process-wide env var
+    # would silently switch every subsequent interactive session to cron
+    # approval semantics. Standalone scheduler processes can still export
+    # the env var; tools/approval.py falls back to it when the contextvar
+    # is unset. Reset in the finally below so the flag can't outlive the
+    # job on a reused thread context.
+    _cron_session_token = _VAR_MAP["HERMES_CRON_SESSION"].set("1")
 
     # Cron execution is an internal scheduler context, not a live inbound
     # gateway message. Do not seed HERMES_SESSION_* contextvars from the
@@ -1540,8 +1637,11 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
     #     .cursorrules from the job's project dir, AND
     #   - the terminal, file, and code-exec tools run commands from there.
     #
-    # tick() serializes workdir-jobs outside the parallel pool, so mutating
-    # os.environ["TERMINAL_CWD"] here is safe for those jobs.  For workdir-less
+    # tick() runs jobs that mutate process-global runtime state (workdir
+    # jobs) under the exclusive side of _env_gate: serialized among
+    # themselves by the single-thread sequential pool AND excluded from
+    # overlapping any parallel-pool job that reads this state mid-run. That
+    # makes mutating os.environ["TERMINAL_CWD"] here safe. For workdir-less
     # jobs we leave TERMINAL_CWD untouched — preserves the original behaviour
     # (skip_context_files=True, tools use whatever cwd the scheduler has).
     _job_workdir = (job.get("workdir") or "").strip() or None
@@ -1926,6 +2026,10 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
         clear_session_vars(_ctx_tokens)
         for _var_name in _cron_delivery_vars:
             _VAR_MAP[_var_name].set("")
+        try:
+            _VAR_MAP["HERMES_CRON_SESSION"].reset(_cron_session_token)
+        except (LookupError, ValueError):
+            pass
         if _session_db:
             # Title the cron session from the job (name → short prompt → id) so
             # sidebars/history show a meaningful label instead of the injected
@@ -1967,21 +2071,44 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
             logger.debug("Job '%s': failed to reap stale auxiliary clients: %s", job_id, e)
 
 
-def tick(verbose: bool = True, adapters=None, loop=None, sync: bool = True) -> int:
+def tick(
+    verbose: bool = True,
+    adapters=None,
+    loop=None,
+    sync: bool = True,
+    *,
+    defer_to_gateway_owner: bool = False,
+) -> int:
     """
     Check and run all due jobs.
-    
+
     Uses a file lock so only one tick runs at a time, even if the gateway's
     in-process ticker and a standalone daemon or manual tick overlap.
-    
+
     Args:
         verbose: Whether to print status messages
         adapters: Optional dict mapping Platform → live adapter (from gateway)
         loop: Optional asyncio event loop (from gateway) for live adapter sends
-    
+        defer_to_gateway_owner: When True, skip execution entirely if a gateway
+            already owns the scheduler for this profile. Non-authoritative
+            tickers (e.g. the Desktop dashboard backend) pass True so that jobs
+            only ever execute from the authorised gateway process ancestry —
+            the ``.tick.lock`` alone gives at-most-once execution but not
+            deterministic provenance, which macOS TCC / Full Disk Access
+            requires. The gateway's own ticker leaves this False so it always
+            runs.
+
     Returns:
-        Number of jobs executed (0 if another tick is already running)
+        Number of jobs executed (0 if another tick is already running, or if
+        deferring to the gateway scheduler owner)
     """
+    if defer_to_gateway_owner and _gateway_scheduler_owner_active():
+        logger.info(
+            "Cron tick skipped — a gateway owns the scheduler for this profile; "
+            "deferring execution to preserve job provenance"
+        )
+        return 0
+
     lock_dir, lock_file = _get_lock_paths()
     lock_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2061,7 +2188,15 @@ def tick(verbose: bool = True, adapters=None, loop=None, sync: bool = True) -> i
                 # responses: do not deliver a blank message, and let the
                 # empty-response guard below mark the run as a soft failure.
                 should_deliver = bool(deliver_content.strip())
-                if should_deliver and success and SILENT_MARKER in deliver_content.strip().upper():
+                # Match the marker only at the start or end of the response
+                # (agents sometimes disobey "nothing else" and append it
+                # after an explanation) — not anywhere inside it, or a report
+                # that merely *mentions* [SILENT] (quoting logs, explaining
+                # the protocol) would be silently swallowed.
+                _resp_norm = deliver_content.strip().upper()
+                if should_deliver and success and (
+                    _resp_norm.startswith(SILENT_MARKER) or _resp_norm.endswith(SILENT_MARKER)
+                ):
                     logger.info("Job '%s': agent returned %s — skipping delivery", job["id"], SILENT_MARKER)
                     should_deliver = False
 
@@ -2088,22 +2223,34 @@ def tick(verbose: bool = True, adapters=None, loop=None, sync: bool = True) -> i
                 mark_job_run(job["id"], False, str(e))
                 return False
 
-        # Partition due jobs: those with a per-job workdir mutate
-        # os.environ["TERMINAL_CWD"] inside run_job, which is process-global —
-        # so they MUST run sequentially to avoid corrupting each other.  Jobs
-        # without a workdir leave env untouched and stay parallel-safe.
+        # Partition due jobs: jobs with a per-job workdir mutate process-global
+        # runtime state inside run_job (os.environ["TERMINAL_CWD"]). They MUST
+        # run one at a time (single-thread pool) AND must not overlap parallel
+        # jobs, which read that same state mid-run (_get_hermes_home() for
+        # .env/config/script resolution, TERMINAL_CWD in terminal/file tools)
+        # — _env_gate enforces the cross-pool exclusion. Jobs without a
+        # workdir stay parallel-safe.
         sequential_jobs = [j for j in due_jobs if (j.get("workdir") or "").strip()]
         parallel_jobs = [j for j in due_jobs if not (j.get("workdir") or "").strip()]
 
         _results: list = []
         _all_futures: list = []
 
-        def _submit_with_guard(job: dict, pool: concurrent.futures.ThreadPoolExecutor):
+        def _submit_with_guard(
+            job: dict,
+            pool: concurrent.futures.ThreadPoolExecutor,
+            exclusive: bool = False,
+        ):
             """Submit a job fire-and-forget with the in-flight dedup guard.
 
             Returns the future, or None if the job was skipped because a prior
             tick's run of the same job is still in flight.  The running-set
             membership is released in the worker's finally block.
+
+            ``exclusive=True`` runs the job under the env-mutation gate's
+            exclusive side (workdir jobs); the default shared side is
+            for parallel jobs.  The gate is acquired in the worker thread, so
+            dispatch never blocks the ticker.
             """
             job_id = job["id"]
             with _running_lock:
@@ -2112,10 +2259,12 @@ def tick(verbose: bool = True, adapters=None, loop=None, sync: bool = True) -> i
                     return None
                 _running_job_ids.add(job_id)
             _ctx = contextvars.copy_context()
+            _gate = _env_gate.exclusive if exclusive else _env_gate.shared
 
-            def _run_and_release(j=job, ctx=_ctx):
+            def _run_and_release(j=job, ctx=_ctx, gate=_gate):
                 try:
-                    return ctx.run(_process_job, j)
+                    with gate():
+                        return ctx.run(_process_job, j)
                 finally:
                     with _running_lock:
                         _running_job_ids.discard(j["id"])
@@ -2127,11 +2276,13 @@ def tick(verbose: bool = True, adapters=None, loop=None, sync: bool = True) -> i
         # WITHOUT blocking the ticker thread — a long workdir job no
         # longer starves the rest of the schedule (same fix as the parallel
         # pass, just serialized).  The in-flight guard prevents a still-running
-        # job from being re-queued on the next tick.
+        # job from being re-queued on the next tick.  exclusive=True takes the
+        # env-mutation gate's writer side so these jobs also never overlap
+        # in-flight parallel jobs reading the same process-global state.
         if sequential_jobs:
             seq_pool = _get_sequential_pool()
             for job in sequential_jobs:
-                fut = _submit_with_guard(job, seq_pool)
+                fut = _submit_with_guard(job, seq_pool, exclusive=True)
                 if fut is None:
                     continue
                 _all_futures.append(fut)

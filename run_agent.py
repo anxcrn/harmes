@@ -99,6 +99,7 @@ from agent.process_bootstrap import (
     OpenAI,  # noqa: F401  # re-exported for tests that mock.patch("run_agent.OpenAI")
     _SafeWriter,  # noqa: F401  # re-exported for tests that `from run_agent import _SafeWriter`
     _get_proxy_for_base_url,
+    _get_tls_ssl_context,
 )
 from agent.iteration_budget import IterationBudget
 
@@ -1466,6 +1467,13 @@ class AIAgent:
         history. When an override is configured for the active turn, mutate the
         in-memory messages list in place so both persistence and returned
         history stay clean.
+
+        Multimodal turns (OpenAI-style content-part lists) are left untouched:
+        the turn-start crash-resilience persist runs before the first API call
+        on the same list the request is built from, so replacing the list with
+        the text-only override would strip image parts before they ever reach
+        the model (#44242). Image redaction for the session DB happens in
+        ``_flush_messages_to_session_db`` instead.
         """
         idx = getattr(self, "_persist_user_message_idx", None)
         override = getattr(self, "_persist_user_message_override", None)
@@ -1474,6 +1482,8 @@ class AIAgent:
         if 0 <= idx < len(messages):
             msg = messages[idx]
             if isinstance(msg, dict) and msg.get("role") == "user":
+                if isinstance(msg.get("content"), list):
+                    return
                 msg["content"] = override
 
     def _persist_session(self, messages: List[Dict], conversation_history: List[Dict] = None):
@@ -2346,7 +2356,11 @@ class AIAgent:
             except Exception as e:
                 logger.debug("Failed to propagate interrupt to child agent: %s", e)
         if not self.quiet_mode:
-            print("\n⚡ Interrupt requested" + (f": '{message[:40]}...'" if message and len(message) > 40 else f": '{message}'" if message else ""))
+            # _safe_print, not print: interrupt() is called from other
+            # threads (input handler, gateway receiver) where stdout may be
+            # gone in headless environments — a raw print would raise into
+            # the delivering thread.
+            self._safe_print("\n⚡ Interrupt requested" + (f": '{message[:40]}...'" if message and len(message) > 40 else f": '{message}'" if message else ""))
 
     def clear_interrupt(self) -> None:
         """Clear any pending interrupt request and the per-thread tool interrupt signal."""
@@ -3457,9 +3471,21 @@ class AIAgent:
             # Explicitly read proxy settings while still honoring NO_PROXY for
             # loopback / local endpoints such as a locally hosted sub2api.
             _proxy = _get_proxy_for_base_url(base_url)
+            # HERMES_TLS_MAX_VERSION caps the TLS handshake (#44365: some CDN
+            # edges kill TLS 1.3 ClientHellos mid-handshake).  httpx ignores
+            # client-level ``verify`` when an explicit ``transport`` is
+            # passed, so the context must go on the transport itself; it is
+            # also passed to the Client so the proxy mount built internally
+            # from ``proxy=`` inherits the same cap.
+            _ssl_ctx = _get_tls_ssl_context()
+            _transport_kwargs: dict = {"socket_options": _sock_opts}
+            _client_kwargs: dict = {"proxy": _proxy}
+            if _ssl_ctx is not None:
+                _transport_kwargs["verify"] = _ssl_ctx
+                _client_kwargs["verify"] = _ssl_ctx
             return _httpx.Client(
-                transport=_httpx.HTTPTransport(socket_options=_sock_opts),
-                proxy=_proxy,
+                transport=_httpx.HTTPTransport(**_transport_kwargs),
+                **_client_kwargs,
             )
         except Exception:
             return None

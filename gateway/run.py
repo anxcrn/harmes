@@ -1187,14 +1187,18 @@ if _config_path.exists():
             file=sys.stderr,
         )
 
-# Apply IPv4 preference if configured (before any HTTP clients are created).
+# Apply IPv4 preference and TLS-version cap if configured (before any HTTP
+# clients are created).
 try:
-    from hermes_constants import apply_ipv4_preference
+    from hermes_constants import apply_ipv4_preference, apply_tls_max_version
     _network_cfg = (_cfg if '_cfg' in dir() else {}).get("network", {})
-    if isinstance(_network_cfg, dict) and _network_cfg.get("force_ipv4"):
-        apply_ipv4_preference(force=True)
+    if isinstance(_network_cfg, dict):
+        if _network_cfg.get("force_ipv4"):
+            apply_ipv4_preference(force=True)
+        if _network_cfg.get("tls_max_version"):
+            apply_tls_max_version(_network_cfg.get("tls_max_version"))
 except Exception as _bootstrap_exc:
-    print(f"  Warning: IPv4 preference application failed: {_bootstrap_exc}", file=sys.stderr)
+    print(f"  Warning: network preference application failed: {_bootstrap_exc}", file=sys.stderr)
 
 # Validate config structure early — log warnings so gateway operators see problems
 try:
@@ -3395,11 +3399,47 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if not mode:
             cfg = _load_gateway_runtime_config()
             mode = str(cfg_get(cfg, "display", "busy_input_mode", default="") or "").strip().lower()
-        if mode == "queue":
-            return "queue"
-        if mode == "steer":
-            return "steer"
-        return "interrupt"
+        return GatewayRunner._normalize_busy_input_mode(mode)
+
+    @staticmethod
+    def _normalize_busy_input_mode(mode: Any, *, default: str = "interrupt") -> str:
+        value = str(mode or "").strip().lower()
+        if value in {"interrupt", "queue", "steer"}:
+            return value
+        return default if default in {"interrupt", "queue", "steer"} else "interrupt"
+
+    def _resolve_busy_input_mode_for_source(self, source: SessionSource) -> str:
+        """Resolve busy-input mode, honoring per-platform display overrides.
+
+        ``display.busy_input_mode`` remains the global default.  Messaging
+        surfaces can opt into safer queue/steer behavior without changing CLI
+        semantics via ``display.platforms.<platform>.busy_input_mode`` or the
+        equivalent env var ``HERMES_GATEWAY_BUSY_INPUT_MODE_<PLATFORM>``.
+        """
+        default = self._normalize_busy_input_mode(getattr(self, "_busy_input_mode", "interrupt"))
+        try:
+            platform_key = _platform_config_key(source.platform)
+        except Exception:
+            return default
+
+        env_key = f"HERMES_GATEWAY_BUSY_INPUT_MODE_{platform_key.upper().replace('-', '_')}"
+        env_mode = os.getenv(env_key, "").strip()
+        if env_mode:
+            return self._normalize_busy_input_mode(env_mode, default=default)
+
+        try:
+            cfg = _load_gateway_config()
+            display_cfg = cfg.get("display") or {}
+            platforms_cfg = display_cfg.get("platforms") or {}
+            platform_cfg = platforms_cfg.get(platform_key)
+            if isinstance(platform_cfg, dict) and platform_cfg.get("busy_input_mode") is not None:
+                return self._normalize_busy_input_mode(
+                    platform_cfg.get("busy_input_mode"),
+                    default=default,
+                )
+        except Exception:
+            return default
+        return default
 
     @staticmethod
     def _load_busy_text_mode() -> str:
@@ -3704,7 +3744,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         running_agent = self._running_agents.get(session_key)
 
-        effective_mode = self._busy_input_mode
+        effective_mode = self._resolve_busy_input_mode_for_source(event.source)
         busy_text_mode = getattr(self, "_busy_text_mode", "interrupt")
         if (
             event.message_type == MessageType.TEXT
@@ -8885,11 +8925,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         _user_entry,
                         skip_db=agent_persisted,
                     )
+                    # The assistant write must NOT be skipped: with an empty
+                    # new-message slice the agent's own DB flush wrote nothing
+                    # this turn, and a response generated this turn cannot
+                    # already be in the loaded history — so there is no
+                    # duplicate risk (#860 / #42039 concern only the user
+                    # entry). With skip_db=agent_persisted this write was a
+                    # no-op (state.db is the canonical transcript store) and
+                    # the delivered response was silently dropped. (#44100)
                     if response:
                         self.session_store.append_to_transcript(
                             session_entry.session_id,
                             {"role": "assistant", "content": response, "timestamp": ts},
-                            skip_db=agent_persisted,
+                            skip_db=False,
                         )
                 else:
                     # Attach the inbound platform message_id to the first user
@@ -8915,7 +8963,36 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             session_entry.session_id, entry,
                             skip_db=agent_persisted,
                         )
-            
+
+                    # Safety net: recovery paths (e.g. partial-stream
+                    # recovery) can deliver a final response without ever
+                    # appending an assistant message to the agent's message
+                    # list. The agent's DB flush then persists only the user
+                    # turn, and because state.db is the canonical transcript
+                    # store, the skip_db writes above cannot backfill it —
+                    # the delivered response is lost and the model re-answers
+                    # every "unanswered" user message next turn (#44100).
+                    # The response provably isn't among the agent-persisted
+                    # messages here, so skip_db=False cannot double-write.
+                    _turn_has_assistant_text = any(
+                        isinstance(m, dict)
+                        and m.get("role") == "assistant"
+                        and not m.get("tool_calls")
+                        and str(m.get("content") or "").strip()
+                        for m in new_messages
+                    )
+                    if response and not _turn_has_assistant_text:
+                        logger.info(
+                            "Delivered response missing from agent transcript "
+                            "— backfilling assistant row for session %s",
+                            session_entry.session_id,
+                        )
+                        self.session_store.append_to_transcript(
+                            session_entry.session_id,
+                            {"role": "assistant", "content": response, "timestamp": ts},
+                            skip_db=False,
+                        )
+
             # Token counts and model are now persisted by the agent directly.
             # Keep only last_prompt_tokens here for context-window tracking and
             # compression decisions.

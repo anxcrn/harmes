@@ -160,6 +160,11 @@ try:
 except (ValueError, TypeError):
     _ws_orphan_reap_grace = 20.0
 _WS_ORPHAN_REAP_GRACE_S = max(0.0, _ws_orphan_reap_grace)
+# If the reap timer fires with more than this much of the grace still
+# unelapsed on the monotonic clock, the host slept through the wait —
+# re-arm instead of reaping (#44183). Big enough to ignore timer jitter
+# and wall-clock NTP nudges, small relative to any real sleep.
+_WS_ORPHAN_REAP_SLEEP_SLACK_S = 0.5
 _DETAIL_SECTION_NAMES = ("thinking", "tools", "subagents", "activity")
 _DETAIL_MODES = frozenset({"hidden", "collapsed", "expanded"})
 
@@ -516,7 +521,26 @@ def _schedule_ws_orphan_reap(sid: str) -> None:
     if _WS_ORPHAN_REAP_GRACE_S <= 0:
         return
 
+    # time.monotonic() (mach_absolute_time / CLOCK_MONOTONIC) does not advance
+    # while the host is asleep, so this deadline measures *awake* time.
+    deadline = time.monotonic() + _WS_ORPHAN_REAP_GRACE_S
+
     def _reap() -> None:
+        # threading.Timer's wait elapses in wall-clock time on platforms
+        # without a monotonic condvar (macOS lacks pthread_condattr_setclock),
+        # so a system sleep makes the timer fire "early" in awake-time terms:
+        # closing a MacBook lid for >20s reaped the parked session at the
+        # instant of wake, before the Desktop app's WS reconnect or
+        # session.resume could re-bind a transport — every sleep/wake cycle
+        # 404'd the open chat (#44183). If the monotonic (awake-time) clock
+        # says the grace hasn't actually elapsed, re-arm for the remainder
+        # so the Desktop gets the full grace of awake time to reconnect.
+        remaining = deadline - time.monotonic()
+        if remaining > _WS_ORPHAN_REAP_SLEEP_SLACK_S:
+            rearm = threading.Timer(remaining, _reap)
+            rearm.daemon = True
+            rearm.start()
+            return
         # Serialize the orphan re-check against session.resume (which re-binds a
         # live transport under _session_resume_lock and would make this session
         # non-orphaned). The actual pop + teardown then goes through the shared
@@ -1548,6 +1572,25 @@ def _runtime_model_config(agent, existing: dict | None = None) -> dict:
     if model:
         config["model"] = model
     if provider:
+        if provider == "custom" and base_url:
+            # ``agent.provider`` is the RESOLVED provider, and for any named
+            # ``providers:`` / ``custom_providers:`` entry that is the literal
+            # string "custom" — persisting it loses the entry identity, so a
+            # later resume/rebuild cannot re-resolve the entry's credentials
+            # (the api_key is deliberately never persisted; see
+            # _stored_session_runtime_overrides). Recover the canonical
+            # ``custom:<name>`` menu key from the endpoint URL so
+            # resolve_runtime_provider() can find the entry again.
+            try:
+                from hermes_cli.runtime_provider import (
+                    find_custom_provider_identity,
+                )
+
+                provider = find_custom_provider_identity(base_url) or provider
+            except Exception:
+                logger.debug(
+                    "custom provider identity lookup failed", exc_info=True
+                )
         config["provider"] = provider
     if base_url:
         config["base_url"] = base_url
@@ -1864,6 +1907,29 @@ def _load_enabled_toolsets() -> list[str] | None:
                 file=sys.stderr,
                 flush=True,
             )
+        return None
+
+
+def _load_disabled_toolsets() -> list[str] | None:
+    """``agent.disabled_toolsets`` from config.yaml, or ``None``.
+
+    The classic CLI (cli.py) and the messaging gateway (gateway/run.py) both
+    forward this list to AIAgent, where get_tool_definitions() strips the
+    named toolsets even out of composite toolsets like ``hermes-cli``
+    (#17309).  The desktop/TUI gateway historically dropped it, so e.g.
+    ``disabled_toolsets: [browser]`` silently had no effect on Desktop —
+    the only consumer was _get_platform_tools()'s name-level subtraction,
+    which can't reach inside a composite default toolset (#44499).
+    """
+    try:
+        from hermes_cli.config import load_config
+
+        agent_cfg = load_config().get("agent") or {}
+        disabled = agent_cfg.get("disabled_toolsets") or None
+        if not disabled:
+            return None
+        return [str(ts) for ts in disabled]
+    except Exception:
         return None
 
 
@@ -3057,6 +3123,8 @@ def _background_agent_kwargs(agent, task_id: str) -> dict:
         "max_iterations": _cfg_max_turns(cfg, 25),
         "enabled_toolsets": getattr(agent, "enabled_toolsets", None)
         or _load_enabled_toolsets(),
+        "disabled_toolsets": getattr(agent, "disabled_toolsets", None)
+        or _load_disabled_toolsets(),
         "quiet_mode": True,
         "verbose_logging": False,
         "ephemeral_system_prompt": getattr(agent, "ephemeral_system_prompt", None)
@@ -3299,9 +3367,30 @@ def _make_agent(
         override_base_url = model_override.get("base_url")
         override_api_key = model_override.get("api_key")
         override_api_mode = model_override.get("api_mode")
+        resolve_kwargs = {}
+        if (
+            override_base_url
+            and str(requested_provider or "").strip().lower() == "custom"
+        ):
+            # Session rows persisted before the custom-provider identity fix
+            # (see _runtime_model_config) stored the resolved provider
+            # "custom", which _get_named_custom_provider cannot match back to
+            # a named ``providers:`` / ``custom_providers:`` entry — the
+            # rebuild then either raised auth_unavailable or silently
+            # resolved placeholder credentials against the patched-back
+            # base_url. Recover the entry identity from the persisted
+            # base_url; failing that, hand the base_url to the direct-alias
+            # branch so pool/env credentials can still be resolved for it.
+            from hermes_cli.runtime_provider import find_custom_provider_identity
+
+            recovered = find_custom_provider_identity(override_base_url)
+            if recovered:
+                requested_provider = recovered
+            resolve_kwargs["explicit_base_url"] = override_base_url
         runtime = resolve_runtime_provider(
             requested=requested_provider,
             target_model=model or None,
+            **resolve_kwargs,
         )
         # The switch already resolved concrete credentials/endpoint; honor them
         # so a custom/named endpoint survives the rebuild even if global
@@ -3350,6 +3439,7 @@ def _make_agent(
             else _load_service_tier()
         ),
         enabled_toolsets=_load_enabled_toolsets(),
+        disabled_toolsets=_load_disabled_toolsets(),
         # OpenRouter provider-routing prefs (config.yaml `provider_routing`).
         # Mirrors the messaging gateway + CLI so the desktop/TUI honors the same
         # routing instead of letting OpenRouter pick providers at random.
@@ -3657,16 +3747,27 @@ def _history_to_messages(history: list[dict]) -> list[dict]:
                 {"role": "tool", "name": name, "context": _tool_ctx(name, args)}
             )
             continue
-        if not content_text.strip():
+        # An assistant turn may carry only reasoning/thinking content with no
+        # visible text (extended-thinking turns, thinking-only recovery
+        # responses). Such a turn is persisted with its reasoning fields and is
+        # recallable from the transcript, but dropping it here as "empty" makes
+        # it vanish from the resumed/reloaded session view while the desktop's
+        # reasoning disclosure has nothing to render. Keep it when it carries
+        # reasoning so the "Thinking…" block still shows. (#44022)
+        reasoning_keys = (
+            "reasoning",
+            "reasoning_content",
+            "reasoning_details",
+            "codex_reasoning_items",
+        )
+        has_reasoning = role == "assistant" and any(
+            m.get(key) for key in reasoning_keys
+        )
+        if not content_text.strip() and not has_reasoning:
             continue
         msg = {"role": role, "text": content_text}
         if role == "assistant":
-            for key in (
-                "reasoning",
-                "reasoning_content",
-                "reasoning_details",
-                "codex_reasoning_items",
-            ):
+            for key in reasoning_keys:
                 if key in m and m.get(key) is not None:
                     msg[key] = m.get(key)
         messages.append(msg)
@@ -5495,6 +5596,23 @@ def _notification_event_dedup_key(evt: dict) -> tuple:
     return (evt_sid, evt_type)
 
 
+def _process_status_payload(evt: dict, text: str) -> dict:
+    """Build the status.update payload for a process notification event.
+
+    Besides the agent-facing formatted text, include the structured fields
+    (event type, command, exit code) so GUI clients can render their own
+    surfaces — e.g. the desktop app's native OS notifications (#44201) —
+    without parsing the [IMPORTANT: ...] prose.
+    """
+    return {
+        "kind": "process",
+        "text": text,
+        "event_type": evt.get("type", "completion"),
+        "command": evt.get("command", ""),
+        "exit_code": evt.get("exit_code"),
+    }
+
+
 def _notification_poller_loop(
     stop_event: threading.Event, sid: str, session: dict
 ) -> None:
@@ -5512,7 +5630,7 @@ def _notification_poller_loop(
     from tools.process_registry import process_registry, format_process_notification
 
     _emitted = set()  # dedup re-queued events so same completion isn't emitted 50 times while session is busy
-    while not stop_event.is_set() and not session.get("_finalized"):
+    while not stop_event.is_set() and not session.get("_finalized") and sid in _sessions:
         try:
             evt = process_registry.completion_queue.get(timeout=0.5)
         except Exception:
@@ -5542,7 +5660,7 @@ def _notification_poller_loop(
         # visible independently.
         _dedup_key = _notification_event_dedup_key(evt)
         if _dedup_key not in _emitted:
-            _emit("status.update", sid, {"kind": "process", "text": text})
+            _emit("status.update", sid, _process_status_payload(evt, text))
             _emitted.add(_dedup_key)
 
         with session["history_lock"]:
@@ -5585,7 +5703,7 @@ def _notification_poller_loop(
 
         _dedup_key = _notification_event_dedup_key(evt)
         if _dedup_key not in _emitted:
-            _emit("status.update", sid, {"kind": "process", "text": text})
+            _emit("status.update", sid, _process_status_payload(evt, text))
             _emitted.add(_dedup_key)
 
         with session["history_lock"]:
@@ -7689,6 +7807,8 @@ def _(rid, params: dict) -> dict:
 
                 new_defs = get_tool_definitions(
                     enabled_toolsets=_load_enabled_toolsets(),
+                    disabled_toolsets=getattr(agent, "disabled_toolsets", None)
+                    or _load_disabled_toolsets(),
                     quiet_mode=True,
                 )
                 agent.tools = new_defs
@@ -9828,7 +9948,16 @@ def _(rid, params: dict) -> dict:
             if session
             else _load_enabled_toolsets()
         )
-        tools = get_tool_definitions(enabled_toolsets=enabled, quiet_mode=True)
+        disabled = (
+            getattr(session["agent"], "disabled_toolsets", None)
+            if session
+            else _load_disabled_toolsets()
+        )
+        tools = get_tool_definitions(
+            enabled_toolsets=enabled,
+            disabled_toolsets=disabled,
+            quiet_mode=True,
+        )
         sections = {}
 
         for tool in sorted(tools, key=lambda t: t["function"]["name"]):

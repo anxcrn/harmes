@@ -69,6 +69,8 @@ export type GatewayEventPayload = {
   count?: number
   // status.update (kind=process → background process completion/watch-match)
   kind?: string
+  event_type?: string
+  exit_code?: null | number
 }
 
 export function textPart(text: string): ChatMessagePart {

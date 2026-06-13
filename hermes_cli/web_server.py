@@ -112,9 +112,14 @@ def _start_desktop_cron_ticker(stop_event: "threading.Event", interval: int = 60
     a user creates in the app would never fire. We run a minimal ticker here
     (no live adapters; delivery falls back to the per-platform send path).
 
-    Cross-process safe: ``cron.scheduler.tick`` takes the ``cron/.tick.lock``
-    file lock, so this never double-fires alongside a real gateway on the same
-    HERMES_HOME — whichever process grabs the lock first wins the tick.
+    Defers to the gateway: ``cron/.tick.lock`` only gives at-most-once
+    execution — whichever process grabs it first runs the tick — which is not
+    enough on macOS, where TCC / Full Disk Access provenance depends on the
+    executing process ancestry. So we pass ``defer_to_gateway_owner=True``:
+    when a gateway already owns the scheduler for this profile, this ticker
+    skips execution and lets the authorised gateway process chain run the job.
+    Only when no gateway is running (a desktop-only setup) does this ticker
+    execute jobs itself.
     """
     from cron.scheduler import tick as cron_tick
 
@@ -122,7 +127,7 @@ def _start_desktop_cron_ticker(stop_event: "threading.Event", interval: int = 60
     # Tick once up front (catches jobs due at launch), then on the interval.
     while not stop_event.is_set():
         try:
-            cron_tick(verbose=False, sync=False)
+            cron_tick(verbose=False, sync=False, defer_to_gateway_owner=True)
         except Exception as e:
             _log.debug("Desktop cron tick error: %s", e)
         stop_event.wait(interval)
@@ -1230,11 +1235,17 @@ def _managed_files_policy(request: Request, *, create_root: bool = True) -> Mana
         root = _ensure_managed_root(raw_forced_root) if create_root else _canonical_path(Path(raw_forced_root))
         return ManagedFilesPolicy(default_path=root, locked_root=root, can_change_path=False)
 
-    if not _local_dashboard_request(request) or _default_hermes_root_is_opt_data():
+    if _default_hermes_root_is_opt_data():
         root = _ensure_managed_root(_HOSTED_MANAGED_FILES_ROOT) if create_root else _HOSTED_MANAGED_FILES_ROOT
         return ManagedFilesPolicy(default_path=root, locked_root=root, can_change_path=False)
 
     home = _canonical_path(Path.home())
+    if not _local_dashboard_request(request):
+        # Remote / auth-gated clients on a host install stay confined to the
+        # dashboard user's home. /opt/data only exists in the hosted (Docker)
+        # filesystem layout, which is detected via HERMES_HOME above — forcing
+        # it here 500s on plain host installs reached over the LAN (#44116).
+        return ManagedFilesPolicy(default_path=home, locked_root=home, can_change_path=False)
     return ManagedFilesPolicy(default_path=home, locked_root=None, can_change_path=True)
 
 
@@ -6485,7 +6496,8 @@ async def delete_session_endpoint(session_id: str, profile: Optional[str] = None
     # desktop routes their DELETE to the remote backend. Omit for current/default.
     db = _open_session_db_for_profile(profile)
     try:
-        if not db.delete_session(session_id):
+        sid = db.resolve_session_id(session_id)
+        if not sid or not db.delete_session(sid):
             raise HTTPException(status_code=404, detail="Session not found")
         return {"ok": True}
     finally:

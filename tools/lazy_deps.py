@@ -61,6 +61,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from hermes_cli._subprocess_compat import windows_hide_flags
+
 logger = logging.getLogger(__name__)
 
 
@@ -346,6 +348,73 @@ def _is_present(spec: str) -> bool:
         return False
 
 
+def _normalize_dist_name(name: str) -> str:
+    """PEP 503 name normalisation: ``Discord.py`` / ``discord_py`` → ``discord-py``."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _broken_imports(specs: tuple[str, ...]) -> list[str]:
+    """Smoke-test that just-installed dists expose importable modules.
+
+    Correct metadata does not guarantee working files: a native extension
+    can be left half-overwritten on Windows while the gateway holds it
+    open, or an interrupted install can leave ``RECORD`` pointing at files
+    that don't exist on disk. Ask the import system whether each dist's
+    declared top-level modules can be found at all.
+
+    Import names come from the installed dist's own metadata
+    (``packages_distributions()``), never from the dist name — the two
+    routinely differ (``Pillow`` → ``PIL``, ``discord.py`` → ``discord``,
+    ``google-api-python-client`` → ``googleapiclient``). A dist counts as
+    broken only when it declares importable modules and *none* of them can
+    be found; a dist with no usable top-level metadata is skipped rather
+    than guessed at. This is a coarse check by design — it catches a fully
+    broken package, not a missing submodule deep inside an importable one.
+
+    Returns the dist names that failed the check.
+    """
+    import importlib
+    import importlib.util
+
+    # Fresh installs aren't visible to already-cached path finders.
+    importlib.invalidate_caches()
+    try:
+        from importlib.metadata import packages_distributions
+        dist_modules: dict[str, list[str]] = {}
+        for module, dists in packages_distributions().items():
+            for dist in dists:
+                dist_modules.setdefault(_normalize_dist_name(dist), []).append(module)
+    except Exception:
+        # No metadata view to verify against — don't guess.
+        return []
+
+    broken: list[str] = []
+    for spec in specs:
+        pkg = _pkg_name_from_spec(spec)
+        # Some build backends leak path-like entries ("pkg/subdir") into
+        # the top-level list; only valid identifiers are importable.
+        modules = [
+            m for m in dist_modules.get(_normalize_dist_name(pkg), [])
+            if m.isidentifier()
+        ]
+        if not modules:
+            continue
+        for module in modules:
+            # Already loaded means importable — and find_spec on a
+            # sys.modules entry reads module.__spec__, which raises on
+            # stub modules (tests inject spec-less fakes via sys.modules).
+            if module in sys.modules:
+                break
+            try:
+                if importlib.util.find_spec(module) is not None:
+                    break
+            except Exception:
+                continue
+        else:
+            broken.append(pkg)
+    return broken
+
+
 def _venv_pip_install(specs: tuple[str, ...], *, timeout: int = 300) -> _InstallResult:
     """Install ``specs`` into the active venv using uv → pip → ensurepip ladder.
 
@@ -366,6 +435,7 @@ def _venv_pip_install(specs: tuple[str, ...], *, timeout: int = 300) -> _Install
                 [uv_bin, "pip", "install", *specs],
                 capture_output=True, text=True, timeout=timeout, env=uv_env,
                 stdin=subprocess.DEVNULL,
+                creationflags=windows_hide_flags(),
             )
             if r.returncode == 0:
                 return _InstallResult(True, r.stdout or "", r.stderr or "")
@@ -380,6 +450,7 @@ def _venv_pip_install(specs: tuple[str, ...], *, timeout: int = 300) -> _Install
             pip_cmd + ["--version"],
             capture_output=True, text=True, timeout=15,
             stdin=subprocess.DEVNULL,
+            creationflags=windows_hide_flags(),
         )
         if probe.returncode != 0:
             raise FileNotFoundError("pip not in venv")
@@ -389,6 +460,7 @@ def _venv_pip_install(specs: tuple[str, ...], *, timeout: int = 300) -> _Install
                 [sys.executable, "-m", "ensurepip", "--upgrade", "--default-pip"],
                 capture_output=True, text=True, timeout=120, check=True,
                 stdin=subprocess.DEVNULL,
+                creationflags=windows_hide_flags(),
             )
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
             return _InstallResult(False, "",
@@ -399,6 +471,7 @@ def _venv_pip_install(specs: tuple[str, ...], *, timeout: int = 300) -> _Install
             pip_cmd + ["install", *specs],
             capture_output=True, text=True, timeout=timeout,
             stdin=subprocess.DEVNULL,
+            creationflags=windows_hide_flags(),
         )
         return _InstallResult(r.returncode == 0, r.stdout or "", r.stderr or "")
     except subprocess.TimeoutExpired as e:
@@ -519,6 +592,19 @@ def ensure(feature: str, *, prompt: bool = True) -> None:
             feature, still_missing,
             "install reported success but packages still not importable "
             "(may require Python restart)"
+        )
+
+    # Metadata being correct doesn't prove the files are: catch installs
+    # where the version check passes but nothing is actually importable
+    # (partial install, native extension clobbered while loaded).
+    broken = _broken_imports(missing)
+    if broken:
+        raise FeatureUnavailable(
+            feature, tuple(missing),
+            "install reported success and metadata checks pass, but "
+            f"import check failed for: {', '.join(broken)} "
+            "(files may be missing or corrupted — try reinstalling, or "
+            "restart and retry)"
         )
 
     logger.info("Lazy install complete for feature %r", feature)

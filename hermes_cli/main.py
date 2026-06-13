@@ -491,8 +491,13 @@ try:
                 if _early_redact is not None:
                     os.environ["HERMES_REDACT_SECRETS"] = str(_early_redact).lower()
         _early_net_cfg = _early_cfg_raw.get("network", {})
-        if isinstance(_early_net_cfg, dict) and _early_net_cfg.get("force_ipv4"):
-            _FORCE_IPV4_EARLY = True
+        if isinstance(_early_net_cfg, dict):
+            if _early_net_cfg.get("force_ipv4"):
+                _FORCE_IPV4_EARLY = True
+            if _early_net_cfg.get("tls_max_version"):
+                from hermes_constants import apply_tls_max_version as _apply_tls
+
+                _apply_tls(_early_net_cfg.get("tls_max_version"))
         del _early_cfg_raw
     del _cfg_path
 except Exception:
@@ -715,6 +720,46 @@ def _relative_time(ts) -> str:
     if delta < 604800:
         return f"{int(delta / 86400)}d ago"
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+
+
+def _disp_width(text: str) -> int:
+    """Terminal display width of *text* (CJK characters occupy 2 columns).
+
+    ``wcswidth`` returns ``-1`` for control characters; clamp to 0 so a
+    weird character can't poison the column math (same convention as
+    ``agent/markdown_tables.py``).
+    """
+    from wcwidth import wcswidth
+
+    w = wcswidth(text)
+    return w if w > 0 else 0
+
+
+def _clip_to_width(text: str, width: int) -> str:
+    """Truncate *text* to at most *width* display columns.
+
+    A plain slice (``text[:n]``) counts characters, so CJK text can still
+    overflow its column by up to 2x; this never splits a double-width
+    character across the boundary.
+    """
+    if _disp_width(text) <= width:
+        return text
+    from wcwidth import wcwidth
+
+    out = []
+    used = 0
+    for ch in text:
+        w = max(wcwidth(ch), 0)
+        if used + w > width:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out)
+
+
+def _pad_to_width(text: str, width: int) -> str:
+    """Column-aware ``str.ljust`` — pads to *width* display columns."""
+    return text + " " * max(0, width - _disp_width(text))
 
 
 def _has_any_provider_configured() -> bool:
@@ -5136,6 +5181,83 @@ def _stop_desktop_processes_locking_build(desktop_dir: Path) -> list[int]:
     return stopped
 
 
+_DESKTOP_REBUILD_BACKUP_DIRNAME = ".rebuild-backup"
+
+
+def _backup_desktop_unpacked_app(desktop_dir: Path) -> Optional[tuple[Path, Path]]:
+    """Move the current unpacked desktop app aside before a repack.
+
+    before-pack.cjs wipes ``appOutDir`` (e.g. ``release/win-unpacked`` holding
+    the live ``Hermes.exe``) so the pack always stages into a clean tree — but
+    the Electron download/extract runs *after* that wipe, so a pack that fails
+    (corrupt cached zip, blocked download, proxy timeout) destroys the only
+    executable the user has and turns their desktop shortcut into a dead link
+    (#44225). Renaming the directory aside keeps a same-volume copy we can
+    restore if the pack ultimately fails, while the hook still finds a clean
+    tree at the original path.
+
+    The backup lives under ``release/.rebuild-backup/`` — NOT a sibling rename
+    — because ``_purge_electron_build_cache`` rmtree's ``release/*-unpacked``
+    between retries and ``_desktop_packaged_executable`` globs ``mac*``; a
+    sibling name would match one of those and either get purged mid-retry or
+    masquerade as the freshly-built app.
+
+    Returns ``(original, backup)``, or ``None`` when there is nothing to back
+    up or the rename failed — in which case the build proceeds exactly as it
+    did before this guard existed. Best-effort: never raises.
+    """
+    exe = _desktop_packaged_executable(desktop_dir)
+    if exe is None:
+        return None
+    try:
+        release_dir = (desktop_dir / "release").resolve()
+        unpacked = exe.resolve()
+    except OSError:
+        return None
+    # Walk up from the executable to the directory directly under release/
+    # (win-unpacked, mac-arm64, linux-unpacked, …) — that is electron-builder's
+    # appOutDir, the unit the before-pack hook deletes.
+    while unpacked.parent != release_dir:
+        if unpacked.parent == unpacked:  # hit filesystem root: exe not under release/
+            return None
+        unpacked = unpacked.parent
+    backup = release_dir / _DESKTOP_REBUILD_BACKUP_DIRNAME / unpacked.name
+    try:
+        if backup.exists():
+            shutil.rmtree(backup)
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        unpacked.rename(backup)
+    except OSError:
+        return None
+    return unpacked, backup
+
+
+def _restore_desktop_unpacked_app(original: Path, backup: Path) -> bool:
+    """Put the pre-rebuild unpacked app back after a failed pack.
+
+    A failed pack may have left a partial tree at ``original``; that tree is a
+    pure build artifact the next pack wipes anyway, so it is safe to discard in
+    favor of the known-good backup. Best-effort: never raises.
+    """
+    try:
+        if original.exists():
+            shutil.rmtree(original)
+        backup.rename(original)
+    except OSError:
+        return False
+    _discard_desktop_unpacked_backup(backup)  # remove the now-empty holder dir
+    return True
+
+
+def _discard_desktop_unpacked_backup(backup: Path) -> None:
+    """Drop the pre-rebuild backup once the new pack has succeeded."""
+    try:
+        shutil.rmtree(backup, ignore_errors=True)
+        backup.parent.rmdir()  # only succeeds when no other backup remains
+    except OSError:
+        pass
+
+
 def _desktop_macos_relaunchable_fixup(desktop_dir: Path) -> None:
     """Make a locally-built (unsigned) macOS desktop app survive in-place self-update.
 
@@ -5292,6 +5414,7 @@ def cmd_gui(args: argparse.Namespace):
             build_label = "source build" if source_mode else "packaged app"
             print(f"→ Building desktop {build_label}...")
             build_script = "build" if source_mode else "pack"
+            backup_entry = None
             if not source_mode:
                 # A running desktop instance launched from release/win-unpacked
                 # holds Hermes.exe locked on Windows, so the pack can't replace
@@ -5301,6 +5424,10 @@ def cmd_gui(args: argparse.Namespace):
                 stopped = _stop_desktop_processes_locking_build(desktop_dir)
                 if stopped:
                     print(f"  ⚠ Stopped running desktop app to free the build output (pid {', '.join(map(str, stopped))})")
+                # Park the current unpacked app outside the pack's blast radius
+                # so a failed rebuild can't leave the user with no executable
+                # at all (#44225); restored below if every retry fails.
+                backup_entry = _backup_desktop_unpacked_app(desktop_dir)
             build_result = subprocess.run([npm, "run", build_script], cwd=desktop_dir, env=env, check=False)
             if build_result.returncode != 0 and not source_mode:
                 # A corrupt cached Electron zip makes `pack` fail with an ENOENT
@@ -5343,6 +5470,9 @@ def cmd_gui(args: argparse.Namespace):
                 _stop_desktop_processes_locking_build(desktop_dir)
                 build_result = subprocess.run([npm, "run", build_script], cwd=desktop_dir, env=mirror_env, check=False)
             if build_result.returncode != 0:
+                if backup_entry is not None and _restore_desktop_unpacked_app(*backup_entry):
+                    print("  ↩ Restored the previous desktop app build — the existing")
+                    print("    install (and its shortcuts) keep working until a rebuild succeeds.")
                 print("✗ Desktop GUI build failed")
                 print(f"  Run manually:  cd apps/desktop && npm run {build_script}")
                 if sys.platform == "win32":
@@ -5351,6 +5481,14 @@ def cmd_gui(args: argparse.Namespace):
                 print("  If the log shows Electron download retries, rebuild via a mirror:")
                 print("    ELECTRON_MIRROR=<mirror-base-url> hermes desktop --force-build")
                 sys.exit(build_result.returncode or 1)
+            if backup_entry is not None:
+                if _desktop_packaged_executable(desktop_dir) is None:
+                    # Pack reported success but left no launchable app (seen
+                    # with misconfigured targets): the old build is still the
+                    # only working one, so put it back instead of dropping it.
+                    _restore_desktop_unpacked_app(*backup_entry)
+                else:
+                    _discard_desktop_unpacked_backup(backup_entry[1])
             packaged_executable = _desktop_packaged_executable(desktop_dir)
             if not source_mode:
                 # Locally-built apps are ad-hoc signed; make them relaunchable after
@@ -5399,6 +5537,77 @@ def cmd_gui(args: argparse.Namespace):
     sys.exit(launch_result.returncode)
 
 
+_DASHBOARD_FLAG_ARITY_CACHE: dict[str, bool] | None = None
+
+
+def _dashboard_global_flag_arity() -> dict[str, bool]:
+    """Map of top-level flags to whether they consume a value token.
+
+    Built by introspecting the real top-level parser (same approach as
+    ``hermes_cli.relaunch``) plus the pre-argparse ``--profile``/``-p``
+    flags, so the dashboard cmdline matcher below never drifts out of
+    sync with the CLI's actual global options.
+    """
+    global _DASHBOARD_FLAG_ARITY_CACHE
+    if _DASHBOARD_FLAG_ARITY_CACHE is None:
+        from hermes_cli._parser import (
+            PRE_ARGPARSE_INHERITED_FLAGS,
+            build_top_level_parser,
+        )
+
+        flags: dict[str, bool] = dict(PRE_ARGPARSE_INHERITED_FLAGS)
+        parser, _subparsers, _chat_parser = build_top_level_parser()
+        for action in parser._actions:
+            takes_value = action.nargs != 0  # store_true/false set nargs=0
+            for opt in action.option_strings:
+                flags[opt] = takes_value
+        _DASHBOARD_FLAG_ARITY_CACHE = flags
+    return _DASHBOARD_FLAG_ARITY_CACHE
+
+
+def _is_dashboard_cmdline(command: str) -> bool:
+    """Return True when *command* is a ``hermes dashboard`` invocation.
+
+    Tokenizes instead of substring-matching so global flags between the
+    entrypoint and the subcommand are still detected — e.g.
+    ``python -m hermes_cli.main --profile work dashboard`` (#44035).
+    Only known top-level flags may appear before ``dashboard``; the first
+    unrecognized token bails out, so cmdlines that merely *mention*
+    dashboard (``hermes -z "fix my dashboard"``) never match.
+    """
+    tokens = [t.strip('"') for t in command.split()]
+
+    entry_idx: int | None = None
+    for i, tok in enumerate(tokens):
+        norm = tok.replace("\\", "/")
+        base = norm.rsplit("/", 1)[-1].lower()
+        if (
+            base in ("hermes", "hermes.exe")
+            or tok == "hermes_cli.main"
+            or norm.endswith("hermes_cli/main.py")
+        ):
+            entry_idx = i
+            break
+    if entry_idx is None:
+        return False
+
+    flag_arity = _dashboard_global_flag_arity()
+    i = entry_idx + 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "dashboard":
+            return True
+        if not tok.startswith("-"):
+            return False  # a different subcommand or free-text argument
+        if "=" in tok:  # --profile=work
+            i += 1
+            continue
+        if tok not in flag_arity:
+            return False  # unknown flag — don't guess at its arity
+        i += 2 if flag_arity[tok] else 1
+    return False
+
+
 def _find_stale_dashboard_pids(
     *,
     exclude_pids: set[int] | None = None,
@@ -5428,11 +5637,6 @@ def _find_stale_dashboard_pids(
 
     Returns an empty list on any scan error (missing ps/wmic, timeout, etc.).
     """
-    patterns = [
-        "hermes dashboard",
-        "hermes_cli.main dashboard",
-        "hermes_cli/main.py dashboard",
-    ]
     self_pid = os.getpid()
     dashboard_pids: list[int] = []
 
@@ -5462,18 +5666,16 @@ def _find_stale_dashboard_pids(
                     current_cmd = line[len("CommandLine=") :]
                 elif line.startswith("ProcessId="):
                     pid_str = line[len("ProcessId=") :]
-                    if (
-                        any(p in current_cmd for p in patterns)
-                        and int(pid_str) != self_pid
-                    ):
-                        try:
-                            dashboard_pids.append(int(pid_str))
-                        except ValueError:
-                            pass
+                    try:
+                        pid = int(pid_str)
+                    except ValueError:
+                        continue
+                    if _is_dashboard_cmdline(current_cmd) and pid != self_pid:
+                        dashboard_pids.append(pid)
         else:
-            # Linux / macOS: scan the process table via ps and match against
-            # the same explicit patterns list used on Windows.  Using ps
-            # (rather than `pgrep -f "hermes.*dashboard"`) keeps us consistent
+            # Linux / macOS: scan the process table via ps and match with
+            # the same cmdline matcher used on Windows.  Using ps (rather
+            # than `pgrep -f "hermes.*dashboard"`) keeps us consistent
             # with `hermes_cli.gateway._scan_gateway_pids` and avoids the
             # greedy regex matching unrelated cmdlines that merely contain
             # both words (e.g. a chat session discussing "dashboard").
@@ -5496,7 +5698,7 @@ def _find_stale_dashboard_pids(
                     except ValueError:
                         continue
                     command = parts[1]
-                    if any(p in command for p in patterns) and pid != self_pid:
+                    if _is_dashboard_cmdline(command) and pid != self_pid:
                         dashboard_pids.append(pid)
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return []
@@ -9526,6 +9728,14 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 # gateway doesn't support SIGUSR1 or doesn't exit within
                 # the drain budget, fall back to SIGTERM — the watcher
                 # still sees the exit and relaunches either way.
+                # Announce the drain first: this wait can hold for the full
+                # budget per gateway with no other output, and on surfaces
+                # that stream update progress (the desktop updater most of
+                # all) the silence reads as a hung update (#44515).
+                print(
+                    f"  → {proc.profile}: draining gateway PID {pid} "
+                    f"(up to {int(_drain_budget)}s)..."
+                )
                 drained = _graceful_restart_via_sigusr1(
                     pid,
                     drain_timeout=_drain_budget,
@@ -11846,20 +12056,30 @@ def main():
             else:
                 print(f"{'Preview':<50} {'Last Active':<13} {'Src':<6} {'ID'}")
                 print("─" * 95)
+            # Truncate and pad by display columns, not characters — CJK
+            # characters are double-width, so str slices / format-spec
+            # padding shift every column to their right (#44199).
             for s in sessions:
                 last_active = _relative_time(s.get("last_active"))
                 preview = (
-                    s.get("preview", "")[:38]
+                    _clip_to_width(s.get("preview", ""), 38)
                     if has_titles
-                    else s.get("preview", "")[:48]
+                    else _clip_to_width(s.get("preview", ""), 48)
                 )
                 if has_titles:
-                    title = (s.get("title") or "—")[:30]
+                    title = _clip_to_width(s.get("title") or "—", 30)
                     sid = s["id"]
-                    print(f"{title:<32} {preview:<40} {last_active:<13} {sid}")
+                    print(
+                        f"{_pad_to_width(title, 32)} "
+                        f"{_pad_to_width(preview, 40)} "
+                        f"{last_active:<13} {sid}"
+                    )
                 else:
                     sid = s["id"]
-                    print(f"{preview:<50} {last_active:<13} {s['source']:<6} {sid}")
+                    print(
+                        f"{_pad_to_width(preview, 50)} "
+                        f"{last_active:<13} {s['source']:<6} {sid}"
+                    )
 
         elif action == "export":
             if args.session_id:
