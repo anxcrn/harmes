@@ -199,6 +199,30 @@ def _extract_text_from_slack_blocks(blocks: list) -> str:
     return "\n".join(parts)
 
 
+def _dedupe_slack_block_text(blocks_text: str, *plain_text_candidates: str) -> str:
+    """Drop Slack rich_text's authored-message echo, preserving quoted extras.
+
+    Slack's plain ``text`` field already contains what the user typed, while
+    modern rich_text blocks often repeat that text before quote/list extras.
+    Compare against both the rewritten command text (``/cmd``) and the raw
+    Slack text (``!cmd``) so bang-command rewrites do not duplicate args.
+    """
+    text = (blocks_text or "").strip()
+    if not text:
+        return ""
+
+    for candidate in plain_text_candidates:
+        candidate = (candidate or "").strip()
+        if not candidate:
+            continue
+        if text == candidate:
+            return ""
+        prefix = f"{candidate}\n"
+        if text.startswith(prefix):
+            return text[len(prefix):].lstrip("\n").strip()
+    return text
+
+
 def _serialize_slack_blocks_for_agent(blocks: list, max_chars: int = 6000) -> str:
     """Return a compact, redacted JSON view of the current message's Block Kit payload."""
     if not blocks:
@@ -2207,6 +2231,7 @@ class SlackAdapter(BasePlatformAdapter):
             return
 
         original_text = event.get("text", "")
+        raw_original_text = original_text
 
         # Slack blocks native slash commands inside threads ("/queue is not
         # supported in threads. Sorry!").  As a workaround, recognise a
@@ -2243,10 +2268,12 @@ class SlackAdapter(BasePlatformAdapter):
         if blocks:
             blocks_text = _extract_text_from_slack_blocks(blocks)
             if blocks_text:
-                # Only append if the blocks contain text not already present
-                # in the plain text field (avoids duplication).
-                stripped_blocks = blocks_text.strip()
-                if stripped_blocks and stripped_blocks not in text.strip():
+                stripped_blocks = _dedupe_slack_block_text(
+                    blocks_text,
+                    text,
+                    raw_original_text,
+                )
+                if stripped_blocks:
                     logger.debug(
                         "Slack: extracted additional text from blocks "
                         "(likely quoted/forwarded content): %s",
@@ -3431,11 +3458,29 @@ class SlackAdapter(BasePlatformAdapter):
         # Preserve DM semantics only for DM channel IDs; shared channels must
         # keep group semantics so different users do not collide into one
         # session key.
+        #
+        # Some Slack slash-command surfaces include thread context. Preserve it
+        # when present so session-scoped commands such as ``/model`` apply to
+        # the same Slack thread/session as the next normal threaded message.
+        # Prefer explicit parent-thread IDs over message timestamps; ``message_ts``
+        # is only a fallback for payloads that expose no thread parent.
+        thread_id = command.get("thread_ts")
+        if not thread_id:
+            message_payload = command.get("message")
+            if isinstance(message_payload, dict):
+                thread_id = message_payload.get("thread_ts")
+        if not thread_id:
+            container_payload = command.get("container")
+            if isinstance(container_payload, dict):
+                thread_id = container_payload.get("thread_ts")
+        if not thread_id:
+            thread_id = command.get("message_ts")
         is_dm = str(channel_id).startswith("D")
         source = self.build_source(
             chat_id=channel_id,
             chat_type="dm" if is_dm else "group",
             user_id=user_id,
+            thread_id=thread_id or None,
         )
 
         event = MessageEvent(
