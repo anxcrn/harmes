@@ -112,6 +112,15 @@ dependencies = [
   # install rather than gating it behind an extra + a mid-session lazy install
   # (which deadlocked the CLI under prompt_toolkit — see #40490).
   "Pillow==12.2.0",
+  # Windows log rotation. Stdlib ``RotatingFileHandler.doRollover()`` uses
+  # ``os.rename()`` which fails with ``PermissionError [WinError 32]`` on
+  # Windows whenever any other thread holds an append-mode handle (always
+  # the case in Hermes — gateway, agent loop, TTS, subagent RPC log
+  # concurrently), pinning ``agent.log`` at the 5 MiB threshold and
+  # spamming stderr on every emit (see #44873). Aliasing the import in
+  # ``hermes_logging.py`` swaps to copy-then-truncate on Windows while
+  # keeping the atomic rename on POSIX. Pure-Python, no compiled deps.
+  "concurrent-log-handler==0.9.29",
 ]
 
 [project.optional-dependencies]
