@@ -508,6 +508,12 @@ class SessionEntry:
     resume_reason: Optional[str] = None  # e.g. "restart_timeout"
     last_resume_marked_at: Optional[datetime] = None
 
+    # Codex app-server thread id for this gateway lane. The gateway process may
+    # restart between Discord messages; persisting this lets the next process
+    # call thread/resume instead of starting a fresh Codex thread and losing the
+    # native Codex working context.
+    codex_thread_id: Optional[str] = None
+
     def to_dict(self) -> Dict[str, Any]:
         result = {
             "session_key": self.session_key,
@@ -538,6 +544,7 @@ class SessionEntry:
             "was_auto_reset": self.was_auto_reset,
             "auto_reset_reason": self.auto_reset_reason,
             "reset_had_activity": self.reset_had_activity,
+            "codex_thread_id": self.codex_thread_id,
         }
         if self.origin:
             result["origin"] = self.origin.to_dict()
@@ -590,6 +597,7 @@ class SessionEntry:
             was_auto_reset=data.get("was_auto_reset", False),
             auto_reset_reason=data.get("auto_reset_reason"),
             reset_had_activity=data.get("reset_had_activity", False),
+            codex_thread_id=data.get("codex_thread_id"),
         )
 
 
@@ -1002,6 +1010,46 @@ class SessionStore:
                 if last_prompt_tokens is not None:
                     entry.last_prompt_tokens = last_prompt_tokens
                 self._save()
+
+    def get_codex_thread_id(self, session_key: str) -> Optional[str]:
+        """Return the persisted Codex app-server thread id for a session key."""
+        if not session_key:
+            return None
+        with self._lock:
+            self._ensure_loaded_locked()
+            entry = self._entries.get(session_key)
+            if entry is None:
+                return None
+            return entry.codex_thread_id
+
+    def set_codex_thread_id(self, session_key: str, thread_id: str) -> bool:
+        """Persist the Codex app-server thread id for restart-safe resume."""
+        thread_id = str(thread_id or "").strip()
+        if not session_key or not thread_id:
+            return False
+        with self._lock:
+            self._ensure_loaded_locked()
+            entry = self._entries.get(session_key)
+            if entry is None:
+                return False
+            if entry.codex_thread_id == thread_id:
+                return True
+            entry.codex_thread_id = thread_id
+            self._save()
+            return True
+
+    def clear_codex_thread_id(self, session_key: str) -> bool:
+        """Clear a persisted Codex thread id at a true conversation boundary."""
+        if not session_key:
+            return False
+        with self._lock:
+            self._ensure_loaded_locked()
+            entry = self._entries.get(session_key)
+            if entry is None or not entry.codex_thread_id:
+                return False
+            entry.codex_thread_id = None
+            self._save()
+            return True
 
     def suspend_session(self, session_key: str) -> bool:
         """Mark a session as suspended so it auto-resets on next access.
