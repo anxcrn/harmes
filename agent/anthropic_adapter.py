@@ -1752,6 +1752,13 @@ def _convert_assistant_message(m: Dict[str, Any]) -> Dict[str, Any]:
     Handles thinking blocks, regular content, tool calls, and
     reasoning_content injection for Kimi/DeepSeek endpoints.
     """
+    # Fast path: original Anthropic content array preserved — use it directly
+    # to maintain thinking-block signature validity (signed against position).
+    raw = m.get("_anthropic_content_blocks")
+    if isinstance(raw, list) and raw:
+        effective = raw or [{"type": "text", "text": "(empty)"}]
+        return {"role": "assistant", "content": effective}
+
     content = m.get("content", "")
     # Anthropic interleaved-thinking fast path: when this turn carries a
     # verbatim, order-preserving block list (set by normalize_response only
@@ -2097,6 +2104,14 @@ def _manage_thinking_signatures(
                     continue
                 new_content.append(b)
             m["content"] = new_content or [{"type": "text", "text": "(empty)"}]
+            # Keep the private order-preserving stash in sync too.
+            if "_anthropic_content_blocks" in m and isinstance(m["_anthropic_content_blocks"], list):
+                m["_anthropic_content_blocks"] = [
+                    b for b in m["_anthropic_content_blocks"]
+                    if not (isinstance(b, dict) and b.get("type") in _THINKING_TYPES)
+                ]
+                if not m["_anthropic_content_blocks"]:
+                    m["_anthropic_content_blocks"] = [{"type": "text", "text": "(thinking elided)"}]
         elif _is_third_party or idx != last_assistant_idx:
             # Third-party: strip ALL thinking blocks (signatures are proprietary).
             # Direct Anthropic: strip from non-latest assistant messages only.
@@ -2105,6 +2120,14 @@ def _manage_thinking_signatures(
                 if not (isinstance(b, dict) and b.get("type") in _THINKING_TYPES)
             ]
             m["content"] = stripped or [{"type": "text", "text": "(thinking elided)"}]
+            # Keep the private order-preserving stash in sync too.
+            if "_anthropic_content_blocks" in m and isinstance(m["_anthropic_content_blocks"], list):
+                m["_anthropic_content_blocks"] = [
+                    b for b in m["_anthropic_content_blocks"]
+                    if not (isinstance(b, dict) and b.get("type") in _THINKING_TYPES)
+                ]
+                if not m["_anthropic_content_blocks"]:
+                    m["_anthropic_content_blocks"] = [{"type": "text", "text": "(thinking elided)"}]
         else:
             # Latest assistant on direct Anthropic: keep signed, downgrade unsigned
             # to text so the reasoning isn't lost.
@@ -2140,6 +2163,29 @@ def _manage_thinking_signatures(
                     if thinking_text:
                         new_content.append({"type": "text", "text": thinking_text})
             m["content"] = new_content or [{"type": "text", "text": "(empty)"}]
+            # Keep the private order-preserving stash in sync with the same
+            # transformation.
+            if "_anthropic_content_blocks" in m and isinstance(m["_anthropic_content_blocks"], list):
+                new_anthropic = []
+                for b in m["_anthropic_content_blocks"]:
+                    if not isinstance(b, dict) or b.get("type") not in _THINKING_TYPES:
+                        new_anthropic.append(b)
+                        continue
+                    if signature_dead:
+                        thinking_text = b.get("thinking", "")
+                        if thinking_text:
+                            new_anthropic.append({"type": "text", "text": thinking_text})
+                        continue
+                    if b.get("type") == "redacted_thinking":
+                        if b.get("data"):
+                            new_anthropic.append(b)
+                    elif b.get("signature"):
+                        new_anthropic.append(b)
+                    else:
+                        thinking_text = b.get("thinking", "")
+                        if thinking_text:
+                            new_anthropic.append({"type": "text", "text": thinking_text})
+                m["_anthropic_content_blocks"] = new_anthropic or [{"type": "text", "text": "(empty)"}]
 
         # Strip cache_control from any remaining thinking/redacted_thinking
         # blocks — cache markers interfere with signature validation.

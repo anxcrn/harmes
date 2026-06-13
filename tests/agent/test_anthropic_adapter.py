@@ -10,6 +10,7 @@ import pytest
 
 from agent.prompt_caching import apply_anthropic_cache_control
 from agent.anthropic_adapter import (
+    _convert_assistant_message,
     _is_azure_anthropic_endpoint,
     _is_oauth_token,
     _refresh_oauth_token,
@@ -2157,3 +2158,110 @@ class TestConvertToolsToAnthropicDedup:
 
     def test_none_tools_returns_empty(self):
         assert convert_tools_to_anthropic(None) == []
+
+
+class TestInterleavedThinkingBlockOrdering:
+    """Test preservation of interleaved thinking+tool_use block order.
+
+    When Anthropic returns interleaved thinking and tool_use blocks, they must
+    be preserved in their original order for signature validity on replay.
+    See: https://github.com/NousResearch/hermes-agent/issues/35975
+    """
+
+    def test_convert_assistant_message_interleaved_preserves_order(self):
+        """Message with anthropic_content_blocks=[thinking1, tool_use1, thinking2]
+        should output content in the same order, not grouped by type."""
+        interleaved_content = [
+            {
+                "type": "thinking",
+                "thinking": "Let me analyze this.",
+                "signature": "sig_1",
+            },
+            {
+                "type": "tool_use",
+                "id": "call_1",
+                "name": "search",
+                "input": {"query": "test"},
+            },
+            {
+                "type": "thinking",
+                "thinking": "Results are promising.",
+                "signature": "sig_2",
+            },
+            {
+                "type": "tool_use",
+                "id": "call_2",
+                "name": "process",
+                "input": {"data": "result"},
+            },
+        ]
+
+        message = {"anthropic_content_blocks": interleaved_content}
+        result = _convert_assistant_message(message)
+
+        assert result["role"] == "assistant"
+        assert result["content"] == interleaved_content
+
+    def test_convert_assistant_message_legacy_fallback(self):
+        """Message without the ordered-block stash should use fallback
+        reconstruction from reasoning_details + tool_calls without error."""
+        message = {
+            "content": "Here are the results",
+            "reasoning_details": [
+                {
+                    "type": "thinking",
+                    "thinking": "Need to search",
+                }
+            ],
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "function": {"name": "search", "arguments": '{"query": "test"}'},
+                }
+            ],
+        }
+
+        # Should not raise; should reconstruct from legacy fields.
+        result = _convert_assistant_message(message)
+
+        assert result["role"] == "assistant"
+        assert isinstance(result["content"], list)
+        # Content should have multiple blocks (thinking, text, tool_use).
+        assert len(result["content"]) >= 3
+
+    def test_normalize_response_stores_ordered_anthropic_blocks(self):
+        """normalize_response() should store the full interleaved content
+        array in provider_data['anthropic_content_blocks'] for preservation."""
+        from agent.transports.anthropic import AnthropicTransport
+
+        # Mock a minimal Anthropic response with signed interleaved blocks.
+        mock_block_1 = SimpleNamespace(
+            type="thinking", thinking="Initial thinking", signature="sig_1"
+        )
+        mock_block_2 = SimpleNamespace(
+            type="tool_use",
+            id="t_1",
+            name="search",
+            input={"q": "test"},
+        )
+        mock_block_3 = SimpleNamespace(
+            type="thinking", thinking="More thinking", signature="sig_2"
+        )
+        mock_response = SimpleNamespace(
+            content=[mock_block_1, mock_block_2, mock_block_3],
+            stop_reason="tool_use",
+        )
+
+        transport = AnthropicTransport()
+        normalized = transport.normalize_response(mock_response)
+
+        # Should have provider_data with the ordered replay stash.
+        assert normalized.provider_data is not None
+        assert "anthropic_content_blocks" in normalized.provider_data
+
+        # The array should preserve the original interleaved order.
+        raw_content = normalized.provider_data["anthropic_content_blocks"]
+        assert len(raw_content) == 3
+        assert raw_content[0]["type"] == "thinking"
+        assert raw_content[1]["type"] == "tool_use"
+        assert raw_content[2]["type"] == "thinking"
