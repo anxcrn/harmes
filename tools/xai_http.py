@@ -87,6 +87,8 @@ def resolve_xai_http_credentials(*, force_refresh: bool = False) -> Dict[str, st
     reactive remediation after a server 401 (mid-window revocation, opaque
     tokens where the proactive JWT check is a no-op, etc.), not as a default —
     the auth-store lock is held for the duration of the refresh.
+
+    Fallback: credential pool — read directly from the profile auth.json(s).
     """
     if not force_refresh:
         try:
@@ -116,6 +118,33 @@ def resolve_xai_http_credentials(*, force_refresh: bool = False) -> Dict[str, st
                 "api_key": access_token,
                 "base_url": base_url or "https://api.x.ai/v1",
             }
+    except Exception:
+        pass
+
+    try:
+        from hermes_constants import get_hermes_home
+
+        profiles_dir = get_hermes_home() / "profiles"
+        for profile_auth in sorted(profiles_dir.glob("*/auth.json")):
+            try:
+                store = json.loads(profile_auth.read_text())
+            except (OSError, json.JSONDecodeError):
+                continue
+            pool = store.get("credential_pool") if isinstance(store, dict) else None
+            entries = pool.get("xai-oauth") if isinstance(pool, dict) else None
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                at = str(entry.get("access_token") or "").strip()
+                if at:
+                    bu = str(entry.get("base_url") or "").strip().rstrip("/")
+                    return {
+                        "provider": "xai-oauth",
+                        "api_key": at,
+                        "base_url": bu or "https://api.x.ai/v1",
+                    }
     except Exception:
         pass
 
