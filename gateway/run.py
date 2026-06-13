@@ -1245,8 +1245,13 @@ from gateway.session import (
 )
 from gateway.delivery import DeliveryRouter
 from gateway.authz_mixin import GatewayAuthorizationMixin
+from gateway.context_anchors import ContextAnchorStore, infer_anchor_type
 from gateway.kanban_watchers import GatewayKanbanWatchersMixin
 from gateway.slash_commands import GatewaySlashCommandsMixin
+from gateway.thread_tasks import (
+    ThreadTaskBindingStore,
+    parse_todoist_task_id,
+)
 from gateway.platforms.base import (
     BasePlatformAdapter,
     EphemeralReply,
@@ -2028,6 +2033,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             has_active_processes_fn=lambda key: process_registry.has_active_for_session(key),
         )
         self.delivery_router = DeliveryRouter(self.config)
+        self.context_anchors = ContextAnchorStore(_hermes_home / "context_anchors.json")
+        self.thread_task_bindings = ThreadTaskBindingStore(_hermes_home / "thread_task_bindings.json")
         self._running = False
         self._gateway_loop: Optional[asyncio.AbstractEventLoop] = None
         self._shutdown_event = asyncio.Event()
@@ -6851,6 +6858,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             if _cmd_def_inner and _cmd_def_inner.name == "background":
                 return await self._handle_background_command(event)
 
+            # Context anchors are control-plane metadata for future turns; they
+            # should not interrupt the active agent turn.
+            if _cmd_def_inner and _cmd_def_inner.name in {"bind-context", "recover"}:
+                if _cmd_def_inner.name == "bind-context":
+                    return await self._handle_bind_context_command(event)
+                return await self._handle_recover_command(event)
+
             # /kanban must bypass the guard. It writes to a profile-agnostic
             # DB (kanban.db), not to the running agent's state. In fact
             # /kanban unblock is often the only way to free a worker that
@@ -6905,6 +6919,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     return await self._handle_update_command(event)
                 if _cmd_def_inner.name == "version":
                     return await self._handle_version_command(event)
+                if _cmd_def_inner.name == "bind-task":
+                    return await self._handle_bind_task_command(event)
+                if _cmd_def_inner.name == "recover":
+                    return await self._handle_recover_command(event)
 
             # Catch-all: any other recognized slash command reached the
             # running-agent guard. Reject gracefully rather than falling
@@ -7312,6 +7330,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         if canonical == "title":
             return await self._handle_title_command(event)
+
+        if canonical == "bind-context":
+            return await self._handle_bind_context_command(event)
+
+        if canonical == "bind-task":
+            return await self._handle_bind_task_command(event)
+
+        if canonical == "recover":
+            return await self._handle_recover_command(event)
 
         if canonical == "resume":
             return await self._handle_resume_command(event)
@@ -8017,6 +8044,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             })
         
         # Build session context
+        source = self._source_with_context_anchor(source)
+        source = self._source_with_thread_task_binding(source)
+        event.source = source
         context = build_session_context(source, self.config, session_entry)
         
         # Set session context variables for tools (task-local, concurrency-safe)
@@ -9196,6 +9226,169 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         return "\n".join(lines)
 
+    def _get_context_anchor_store(self) -> ContextAnchorStore:
+        store = getattr(self, "context_anchors", None)
+        if store is None:
+            store = ContextAnchorStore(_hermes_home / "context_anchors.json")
+            self.context_anchors = store
+        return store
+
+    def _source_with_context_anchor(self, source: SessionSource) -> SessionSource:
+        """Attach durable context-anchor metadata before prompt injection."""
+
+        try:
+            anchor = self._get_context_anchor_store().resolve_for_source(source)
+        except Exception:
+            logger.debug("Failed to resolve context anchor", exc_info=True)
+            return source
+        if not anchor:
+            return source
+        return dataclasses.replace(source, context_anchor=anchor.to_dict())
+
+    async def _handle_bind_context_command(self, event: MessageEvent) -> str:
+        """Bind, show, or remove a context anchor for the current chat/thread."""
+
+        source = event.source
+        raw_args = event.get_command_args().strip()
+        store = self._get_context_anchor_store()
+        if not raw_args or raw_args.lower() in {"show", "status"}:
+            anchor = store.resolve_for_source(source)
+            if not anchor:
+                return (
+                    "No context anchor is bound to this chat/thread. "
+                    "Use `/bind-context <type> <id-or-url> [title]`."
+                )
+            title = f" — {anchor.title}" if anchor.title else ""
+            url = f"\n{anchor.url}" if anchor.url else ""
+            return f"Bound context anchor: `{anchor.anchor_type}:{anchor.anchor_id}`{title}{url}"
+        if raw_args.lower() in {"off", "clear", "remove", "unbind"}:
+            removed = store.unbind(source)
+            if removed:
+                return (
+                    f"Removed context anchor `{removed.anchor_type}:{removed.anchor_id}` "
+                    "from this chat/thread."
+                )
+            fallback = store.resolve_for_source(source)
+            if fallback and fallback.source == "thread-title":
+                return (
+                    "No manual context anchor was set; this chat/thread still has "
+                    "a context marker in its title. Remove `[context:<type>:<id>]` "
+                    "from the title to disable title fallback."
+                )
+            return "No context anchor was set for this chat/thread."
+
+        parts = raw_args.split(maxsplit=2)
+        if len(parts) == 1:
+            anchor_id = parts[0].strip()
+            anchor_type = infer_anchor_type(anchor_id)
+            title = ""
+        elif len(parts) >= 2:
+            anchor_type = parts[0].strip().lower()
+            anchor_id = parts[1].strip()
+            title = parts[2].strip() if len(parts) == 3 else ""
+        else:
+            anchor_type = ""
+            anchor_id = ""
+            title = ""
+        if not anchor_type or not anchor_id:
+            return "Usage: /bind-context <type> <id-or-url> [optional title]"
+        url = anchor_id if anchor_type == "url" and anchor_id.lower().startswith(("http://", "https://")) else ""
+        try:
+            anchor = store.bind(
+                source,
+                anchor_type=anchor_type,
+                anchor_id=anchor_id,
+                title=title,
+                url=url,
+                source_label="manual",
+            )
+        except ValueError:
+            return "Usage: /bind-context <type> <id-or-url> [optional title]"
+        title_suffix = f" — {anchor.title}" if anchor.title else ""
+        url_suffix = f"\n{anchor.url}" if anchor.url else ""
+        return (
+            f"Bound this chat/thread to context anchor `{anchor.anchor_type}:{anchor.anchor_id}`{title_suffix}.\n"
+            "Future turns will include this anchor in session context."
+            f"{url_suffix}"
+        )
+
+    def _get_thread_task_binding_store(self) -> ThreadTaskBindingStore:
+        store = getattr(self, "thread_task_bindings", None)
+        if store is None:
+            store = ThreadTaskBindingStore(_hermes_home / "thread_task_bindings.json")
+            self.thread_task_bindings = store
+        return store
+
+    def _source_with_thread_task_binding(self, source: SessionSource) -> SessionSource:
+        """Attach durable thread/task metadata to the source before prompt injection."""
+
+        try:
+            binding = self._get_thread_task_binding_store().resolve_for_source(source)
+        except Exception:
+            logger.debug("Failed to resolve thread task binding", exc_info=True)
+            return source
+        if not binding:
+            return source
+        return dataclasses.replace(source, task_binding=binding.to_dict())
+
+    async def _handle_bind_task_command(self, event: MessageEvent) -> str:
+        """Bind, show, or remove a Todoist task reference for the current chat/thread."""
+
+        source = event.source
+        raw_args = event.get_command_args().strip()
+        store = self._get_thread_task_binding_store()
+        if not raw_args or raw_args.lower() in {"show", "status"}:
+            binding = store.resolve_for_source(source)
+            if not binding:
+                return "No Todoist task is bound to this chat/thread. Use `/bind-task <task_id> [title]`."
+            title = f" — {binding.task_title}" if binding.task_title else ""
+            return f"Bound Todoist task: `{binding.task_id}`{title}\n{binding.url}"
+        if raw_args.lower() in {"off", "clear", "remove", "unbind"}:
+            removed = store.unbind(source)
+            if removed:
+                return f"Removed Todoist task binding `{removed.task_id}` from this chat/thread."
+            fallback = store.resolve_for_source(source)
+            if fallback and fallback.source == "thread-title":
+                return (
+                    "No manual binding was set; this chat/thread still has a Todoist id "
+                    "in its title. Remove `[T:<task_id>]` from the title to disable "
+                    "title fallback."
+                )
+            return "No Todoist task binding was set for this chat/thread."
+
+        first, _, rest = raw_args.partition(" ")
+        task_id = first if first.isdigit() else parse_todoist_task_id(raw_args)
+        if not task_id:
+            return "Usage: /bind-task <todoist_task_id> [optional title]"
+        title = rest.strip() if first == task_id else ""
+        binding = store.bind(source, task_id, task_title=title, source_label="manual")
+        title_suffix = f" — {binding.task_title}" if binding.task_title else ""
+        return (
+            f"Bound this chat/thread to Todoist task `{binding.task_id}`{title_suffix}.\n"
+            f"Future turns will include this task reference in session context.\n"
+            f"{binding.url}"
+        )
+
+    async def _handle_recover_command(self, event: MessageEvent) -> str:
+        """Show the durable context-recovery anchor for the current chat/thread."""
+
+        anchor = self._get_context_anchor_store().resolve_for_source(event.source)
+        binding = self._get_thread_task_binding_store().resolve_for_source(event.source)
+        if not anchor and not binding:
+            return (
+                "No recovery anchor found for this chat/thread. Add `[context:<type>:<id>]` "
+                "or `[T:<task_id>]` to the thread title, or run `/bind-context ...` / `/bind-task ...`."
+            )
+        response_lines = ["Recovery anchor for this chat/thread:"]
+        if anchor:
+            title = f"\nTitle: {anchor.title}" if anchor.title else ""
+            url = f"\nURL: {anchor.url}" if anchor.url else ""
+            response_lines.append(f"Context anchor: `{anchor.anchor_type}:{anchor.anchor_id}`{title}{url}")
+        if binding:
+            title = f"\nTitle: {binding.task_title}" if binding.task_title else ""
+            response_lines.append(f"Todoist task: `{binding.task_id}`{title}\nURL: {binding.url}")
+        response_lines.append("I will inject this into future session context automatically.")
+        return "\n".join(response_lines)
 
 
 
