@@ -11,7 +11,8 @@ import {
   getMessagingPlatforms,
   type MessagingEnvVarInfo,
   type MessagingPlatformInfo,
-  updateMessagingPlatform
+  updateMessagingPlatform,
+  startGateway
 } from '@/hermes'
 import { type Translations, useI18n } from '@/i18n'
 import { AlertTriangle, ExternalLink, Save, Trash2 } from '@/lib/icons'
@@ -182,6 +183,16 @@ export function MessagingView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
 
     try {
       await updateMessagingPlatform(platform.id, { enabled })
+
+      // Start gateway whenever a messaging platform is enabled.
+      // Don't auto-stop on disable — other platforms may still be
+      // using the gateway.  Users control lifecycle via /cron or CLI.
+      if (enabled) {
+        startGateway().catch(() =>
+          notify({ kind: 'warning', title: m.gatewayStopped, message: m.hintGatewayStopped })
+        )
+      }
+
       setPlatforms(
         current =>
           current?.map(row =>
@@ -197,7 +208,7 @@ export function MessagingView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
       notify({
         kind: 'success',
         title: enabled ? m.platformEnabled(platform.name) : m.platformDisabled(platform.name),
-        message: m.restartToApply
+        message: enabled ? m.restartToApply : undefined
       })
     } catch (err) {
       notifyError(err, m.failedUpdate(platform.name))

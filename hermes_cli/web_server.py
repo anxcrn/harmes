@@ -125,6 +125,13 @@ def _start_desktop_cron_ticker(stop_event: "threading.Event", interval: int = 60
             cron_tick(verbose=False, sync=False)
         except Exception as e:
             _log.debug("Desktop cron tick error: %s", e)
+
+        # Desktop-managed gateway self-healing (same loop, same interval).
+        try:
+            _gateway_health_tick()
+        except Exception as e:
+            _log.debug("Gateway health tick error: %s", e)
+
         stop_event.wait(interval)
 
 
@@ -1663,6 +1670,7 @@ async def get_status():
         "active_sessions": active_sessions,
         "auth_required": auth_required,
         "auth_providers": auth_providers,
+        "desktop_managed": _read_desktop_managed_flag(),
     }
 
 
@@ -2086,6 +2094,118 @@ def _tail_lines(path: Path, n: int) -> List[str]:
         return []
     lines = text.splitlines()
     return lines[-n:] if n > 0 else lines
+
+
+def _read_gateway_state() -> Dict[str, Any]:
+    """Read gateway_state.json, returning {} on any error."""
+    try:
+        return json.loads((get_hermes_home() / "gateway_state.json").read_text(encoding="utf-8"))  # type: ignore[union-attr]
+    except Exception:
+        return {}
+
+
+def _write_gateway_state(state: Dict[str, Any]) -> None:
+    """Atomically write gateway_state.json."""
+    home = get_hermes_home()
+    tmp = home / "gateway_state.json.tmp"
+    target = home / "gateway_state.json"
+    tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    tmp.replace(target)
+
+
+_DESKTOP_MANAGED_FLAG = ".desktop_managed"
+_GATEWAY_MAX_CRASHES_PER_HOUR = 3
+
+# Gateway crash-rate limiting — in-memory window, resets on process restart.
+_gateway_crash_count = 0
+_gateway_crash_window_start = 0.0  # time.monotonic()
+
+
+def _write_desktop_managed_flag(managed: bool) -> None:
+    """Write the desktop-managed companion flag.
+
+    Uses a separate file (``.desktop_managed``) instead of
+    ``gateway_state.json`` to avoid a race with the gateway's own
+    ``_write_runtime_status()`` which also writes gateway_state.json
+    and would overwrite our ``desktop_managed`` field.
+
+    Uses tmp+replace for atomic write — concurrent start/stop cannot
+    produce a torn file.
+    """
+    try:
+        home = get_hermes_home()
+        tmp = home / f"{_DESKTOP_MANAGED_FLAG}.tmp"
+        target = home / _DESKTOP_MANAGED_FLAG
+        tmp.write_text(
+            json.dumps({"desktop_managed": managed}, indent=2),
+            encoding="utf-8",
+        )
+        tmp.replace(target)
+    except Exception:
+        pass  # best-effort; not on the critical path
+
+
+def _read_desktop_managed_flag() -> bool:
+    """Read the desktop-managed companion flag, returning False if absent."""
+    try:
+        flag = get_hermes_home() / _DESKTOP_MANAGED_FLAG
+        if flag.exists():
+            return json.loads(flag.read_text(encoding="utf-8")).get("desktop_managed", False)
+    except Exception:
+        pass
+    return False
+
+
+def _gateway_health_tick() -> None:
+    """Check whether the Desktop-managed gateway needs a restart.
+
+    This runs inline in the Desktop cron ticker loop (every 60 s) so that
+    a crashed gateway recovers without a manual intervention or external
+    watchdog.  Only acts when ``.desktop_managed`` is ``True`` — a user
+    who stops the gateway through the Desktop toggle clears the flag and
+    the health-check becomes a no-op.
+    """
+    import time
+
+    if not _read_desktop_managed_flag():
+        return
+
+    # Is the gateway already running?  Short-circuit — nothing to do.
+    try:
+        from gateway.status import get_running_pid
+
+        existing_pid = get_running_pid(cleanup_stale=False)
+    except Exception:
+        return  # can't determine; skip this tick
+
+    if existing_pid is not None:
+        return  # healthy
+
+    # Gateway is dead — honour the crash-rate limit.
+    global _gateway_crash_count, _gateway_crash_window_start
+    now = time.monotonic()
+    if now - _gateway_crash_window_start > 3600:
+        _gateway_crash_count = 0
+        _gateway_crash_window_start = now
+
+    if _gateway_crash_count >= _GATEWAY_MAX_CRASHES_PER_HOUR:
+        _log.warning(
+            "Gateway health-check: rate-limited (%d crashes in the last hour), "
+            "not restarting",
+            _gateway_crash_count,
+        )
+        return
+
+    _gateway_crash_count += 1
+    _log.info(
+        "Gateway health-check: restarting (crash %d/%d this hour)",
+        _gateway_crash_count,
+        _GATEWAY_MAX_CRASHES_PER_HOUR,
+    )
+    try:
+        _spawn_hermes_action(["gateway", "start"], "gateway-start")
+    except Exception:
+        _log.exception("Gateway health-check: restart spawn failed")
 
 
 def _spawn_gateway_restart() -> Tuple[subprocess.Popen, bool]:
@@ -4770,6 +4890,14 @@ async def update_messaging_platform(
 
             if body.enabled is not None:
                 _write_platform_enabled(platform_id, body.enabled)
+
+            # Record desktop_managed intent — frontend's toggle
+            # handler will POST /api/gateway/start separately.
+            if body.enabled:
+                try:
+                    _write_desktop_managed_flag(True)
+                except Exception:
+                    pass  # best-effort
 
         return {"ok": True, "platform": platform_id}
     except HTTPException:
@@ -7555,22 +7683,61 @@ async def set_webhook_enabled(name: str, body: WebhookEnabledToggle):
 
 
 @app.post("/api/gateway/start")
-async def start_gateway():
+async def start_gateway(request: Request):
+    """Start Hermes Gateway.
+
+    Delegates to ``hermes gateway start`` which dispatches to the
+    platform-appropriate handler (systemd / launchd / gateway_windows).
+    On Windows, ``gateway_windows.start()`` prefers ``schtasks /Run``
+    and falls back to a detached ``pythonw.exe`` spawn.
+
+    If a gateway is already running, the handler returns immediately
+    and we still write the ``desktop_managed`` flag so the cron
+    health-check knows the Desktop is in charge."""
+    _require_token(request)
     try:
+        # 1 — Check if already running (fast path — mark as managed)
+        try:
+            from gateway.status import get_running_pid
+            existing_pid = get_running_pid(cleanup_stale=False)
+        except ImportError:
+            existing_pid = None
+
+        if existing_pid is not None:
+            _write_desktop_managed_flag(True)
+            return {"ok": True, "pid": existing_pid, "already_running": True}
+
+        # 2 — Spawn ``hermes gateway start`` as a background action.
+        #     On Linux this becomes ``systemctl start``.
+        #     On macOS this becomes ``launchctl kickstart``.
+        #     On Windows this becomes ``gateway_windows.start()``
+        #     (schtasks /Run or detached pythonw.exe spawn).
         proc = _spawn_hermes_action(["gateway", "start"], "gateway-start")
-    except Exception as exc:
+
+        # 3 — Mark as desktop-managed.  Uses a companion file (not
+        #     gateway_state.json) to avoid a race with the gateway's own
+        #     _write_runtime_status() which also writes gateway_state.json
+        #     and would overwrite our flag.
+        _write_desktop_managed_flag(True)
+    except Exception:
         _log.exception("Failed to spawn gateway start")
-        raise HTTPException(status_code=500, detail=f"Failed to start gateway: {exc}")
+        raise HTTPException(status_code=500, detail="Internal server error")
     return {"ok": True, "pid": proc.pid, "name": "gateway-start"}
 
 
 @app.post("/api/gateway/stop")
-async def stop_gateway():
+async def stop_gateway(request: Request):
+    """Stop Hermes Gateway (called from Desktop toggle).
+
+    Also clears the desktop_managed flag so the cron health-check
+    does not attempt to restart a gateway the user explicitly stopped."""
+    _require_token(request)
     try:
         proc = _spawn_hermes_action(["gateway", "stop"], "gateway-stop")
-    except Exception as exc:
+        _write_desktop_managed_flag(False)
+    except Exception:
         _log.exception("Failed to spawn gateway stop")
-        raise HTTPException(status_code=500, detail=f"Failed to stop gateway: {exc}")
+        raise HTTPException(status_code=500, detail="Internal server error")
     return {"ok": True, "pid": proc.pid, "name": "gateway-stop"}
 
 
