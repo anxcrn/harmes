@@ -3494,7 +3494,7 @@ class SlackAdapter(BasePlatformAdapter):
             source = SessionSource(
                 platform=Platform.SLACK,
                 chat_id=channel_id,
-                chat_type="group",
+                chat_type="dm" if str(channel_id).startswith("D") else "group",
                 user_id=user_id,
                 thread_id=thread_ts,
             )
