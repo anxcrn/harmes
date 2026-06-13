@@ -32,6 +32,8 @@ Requires:
 """
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -40,6 +42,7 @@ import os
 import socket as _socket
 import re
 import sqlite3
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -92,6 +95,7 @@ MAX_REQUEST_BYTES = 10_000_000  # 10 MB — accommodates long agent conversation
 CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS = 30.0
 MAX_NORMALIZED_TEXT_LENGTH = 65_536  # 64 KB cap for normalized content parts
 MAX_CONTENT_LIST_SIZE = 1_000  # Max items when content is an array
+
 
 
 def _coerce_port(value: Any, default: int = DEFAULT_PORT) -> int:
@@ -1282,6 +1286,221 @@ class APIServerAdapter(BasePlatformAdapter):
             "object": "list",
             "platform": "api_server",
             "data": data,
+        })
+
+    # ------------------------------------------------------
+    # POST /api/audio/transcribe — voice dictation
+    # ------------------------------------------------------
+
+    _MAX_TRANSCRIPTION_BYTES = 10 * 1024 * 1024  # 10 MB
+
+    async def _handle_audio_transcribe(self, request: web.Request) -> web.Response:
+        """Transcribe an audio recording sent as a base64 data-URL.
+
+        Accepts JSON with ``data_url`` (required) and optional ``mime_type``.
+        Returns ``{ok: bool, transcript: str, provider?: str}``.
+        """
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "transcript": "", "error": "Invalid JSON body"},
+                status=400,
+            )
+
+        data_url = (body.get("data_url") or "").strip()
+        if not data_url.startswith("data:") or "," not in data_url:
+            return web.json_response(
+                {"ok": False, "transcript": "", "error": "Missing or invalid data_url"},
+                status=400,
+            )
+
+        header, encoded = data_url.split(",", 1)
+        if ";base64" not in header:
+            return web.json_response(
+                {"ok": False, "transcript": "", "error": "data_url must be base64-encoded"},
+                status=400,
+            )
+
+        mime_type = (body.get("mime_type") or header[5:].split(";", 1)[0] or "audio/webm").strip()
+        normalized_mime = mime_type.split(";", 1)[0].lower()
+        if not (normalized_mime.startswith("audio/") or normalized_mime == "video/webm"):
+            return web.json_response(
+                {"ok": False, "transcript": "", "error": "Payload must be an audio recording"},
+                status=400,
+            )
+
+        try:
+            audio_bytes = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError):
+            return web.json_response(
+                {"ok": False, "transcript": "", "error": "Invalid base64 audio data"},
+                status=400,
+            )
+
+        if not audio_bytes:
+            return web.json_response(
+                {"ok": False, "transcript": "", "error": "Audio recording is empty"},
+                status=400,
+            )
+        if len(audio_bytes) > self._MAX_TRANSCRIPTION_BYTES:
+            return web.json_response(
+                {"ok": False, "transcript": "", "error": "Audio recording is too large"},
+                status=413,
+            )
+
+        # Determine file extension from mime type
+        ext_map = {
+            "audio/webm": ".webm",
+            "audio/wav": ".wav",
+            "audio/mp4": ".m4a",
+            "audio/mpeg": ".mp3",
+            "audio/ogg": ".ogg",
+            "audio/flac": ".flac",
+            "video/webm": ".webm",
+        }
+        suffix = ext_map.get(normalized_mime, ".webm")
+
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+                tmp.write(audio_bytes)
+                tmp_path = tmp.name
+
+            from tools.transcription_tools import transcribe_audio
+
+            result = await asyncio.to_thread(transcribe_audio, tmp_path)
+            success = bool(result.get("success"))
+            transcript = str(result.get("transcript") or "").strip()
+            provider = result.get("provider")
+            error = result.get("error")
+
+            if success and transcript:
+                return web.json_response({
+                    "ok": True,
+                    "transcript": transcript,
+                    "provider": provider,
+                })
+            else:
+                return web.json_response({
+                    "ok": False,
+                    "transcript": "",
+                    "error": error or "Transcription returned no text",
+                })
+        except ImportError:
+            return web.json_response({
+                "ok": False,
+                "transcript": "",
+                "error": "STT is not available — install transcription dependencies",
+            })
+        except Exception as exc:
+            logger.exception("Audio transcription failed")
+            return web.json_response({
+                "ok": False,
+                "transcript": "",
+                "error": f"Transcription error: {exc}",
+            })
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    # ------------------------------------------------------
+    # POST /api/audio/speak — text-to-speech synthesis
+    # ------------------------------------------------------
+
+    _MAX_SPEAK_TEXT_BYTES = 4096  # 4 KB of UTF-8 text
+
+    async def _handle_audio_speak(self, request: web.Request) -> web.Response:
+        """Synthesize speech from text and return as a base64 data URL.
+
+        Accepts JSON with ``text`` (required).  Delegates to the existing
+        TTS provider chain configured in ``~/.hermes/config.yaml`` under
+        ``tts.`` — Edge TTS (default), OpenAI, ElevenLabs, and others.
+
+        Returns ``{ok: bool, data_url: str, mime_type: str, provider?: str}``.
+        """
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(
+                {"ok": False, "error": "Invalid JSON body"},
+                status=400,
+            )
+
+        text = (body.get("text") or "").strip()
+        if not text:
+            return web.json_response(
+                {"ok": False, "error": "Text is required"},
+                status=400,
+            )
+        if len(text.encode("utf-8")) > self._MAX_SPEAK_TEXT_BYTES:
+            return web.json_response(
+                {"ok": False, "error": "Text is too long"},
+                status=413,
+            )
+
+        try:
+            from tools.tts_tool import text_to_speech_tool
+
+            result_json = await asyncio.to_thread(text_to_speech_tool, text)
+            result = json.loads(result_json) if isinstance(result_json, str) else result_json
+        except ImportError:
+            return web.json_response({
+                "ok": False,
+                "error": "TTS is not available — install TTS dependencies",
+            }, status=500)
+        except Exception as exc:
+            logger.exception("Speech synthesis failed")
+            return web.json_response({
+                "ok": False,
+                "error": f"Speech synthesis error: {exc}",
+            }, status=500)
+
+        if not isinstance(result, dict) or not result.get("success"):
+            return web.json_response({
+                "ok": False,
+                "error": result.get("error") if isinstance(result, dict) else "Speech synthesis failed",
+            }, status=400)
+
+        file_path = result.get("file_path")
+        if not file_path or not os.path.isfile(file_path):
+            return web.json_response({
+                "ok": False,
+                "error": "Audio file not found — synthesis produced no output",
+            }, status=500)
+
+        ext = os.path.splitext(file_path)[1].lower()
+        mime_type = {
+            ".mp3": "audio/mpeg",
+            ".ogg": "audio/ogg",
+            ".opus": "audio/ogg",
+            ".wav": "audio/wav",
+            ".flac": "audio/flac",
+        }.get(ext, "audio/mpeg")
+
+        try:
+            with open(file_path, "rb") as fh:
+                audio_bytes = fh.read()
+        except OSError as exc:
+            return web.json_response({
+                "ok": False,
+                "error": f"Could not read audio file: {exc}",
+            })
+        finally:
+            try:
+                os.unlink(file_path)
+            except OSError:
+                pass
+
+        encoded = base64.b64encode(audio_bytes).decode("ascii")
+        return web.json_response({
+            "ok": True,
+            "data_url": f"data:{mime_type};base64,{encoded}",
+            "mime_type": mime_type,
+            "provider": result.get("provider"),
         })
 
     # ------------------------------------------------------------------
@@ -4167,6 +4386,10 @@ class APIServerAdapter(BasePlatformAdapter):
             self._app.router.add_get("/v1/capabilities", self._handle_capabilities)
             self._app.router.add_get("/v1/skills", self._handle_skills)
             self._app.router.add_get("/v1/toolsets", self._handle_toolsets)
+            # Voice dictation
+            self._app.router.add_post("/api/audio/transcribe", self._handle_audio_transcribe)
+            # Text-to-speech synthesis
+            self._app.router.add_post("/api/audio/speak", self._handle_audio_speak)
             # Session/client control surface (thin wrappers over SessionDB + _run_agent)
             self._app.router.add_get("/api/sessions", self._handle_list_sessions)
             self._app.router.add_post("/api/sessions", self._handle_create_session)
