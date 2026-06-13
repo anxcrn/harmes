@@ -472,6 +472,23 @@ export interface Translations {
       postSetupErrorMessage: (step: string) => string
       postSetupFailed: (step: string) => string
     }
+    uninstall: {
+      heading: string
+      title: string
+      description: string
+      checking: string
+      confirmTitle: string
+      confirmDescription: (consequence: string) => string
+      confirmApp: string
+      yesUninstall: string
+      uninstalling: string
+      errorFallback: string
+      modes: Record<'gui' | 'lite' | 'full', {
+        title: string
+        description: string
+        consequence: string
+      }>
+    }
   }
 
   skills: {
