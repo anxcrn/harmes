@@ -1322,7 +1322,22 @@ def build_skills_system_prompt(
     if not skills_by_category:
         result = ""
     else:
+        # Check if descriptions should be included in the prompt.
+        # Defaults to False (names-only) to avoid OAuth Max 400 on Anthropic.
+        # Set skills.include_descriptions_in_prompt: true in config.yaml to
+        # re-enable for providers that support longer prompts.
+        _include_desc = False
+        try:
+            from hermes_cli.config import load_config
+            _cfg = load_config()
+            _include_desc = bool(
+                _cfg.get("skills", {}).get("include_descriptions_in_prompt", False)
+            )
+        except Exception:
+            pass
+
         index_lines = []
+        _total_skills = 0
         for category in sorted(skills_by_category.keys()):
             # Deduplicate and sort skills within each category
             seen = set()
@@ -1339,10 +1354,31 @@ def build_skills_system_prompt(
                 if name in seen:
                     continue
                 seen.add(name)
-                if desc:
+                _total_skills += 1
+                if _include_desc and desc:
                     index_lines.append(f"    - {name}: {desc}")
                 else:
                     index_lines.append(f"    - {name}")
+
+        if not _include_desc:
+            logger.debug(
+                "Skills catalog: names-only mode (%d skills, descriptions omitted "
+                "to avoid OAuth Max 400). Set skills.include_descriptions_in_prompt: true "
+                "to re-enable.",
+                _total_skills,
+            )
+
+        # Prompt budget guard: warn if the skills section grows too large.
+        # A rough heuristic: 1 token per 4 chars.  4000 tokens ≈ 16KB.
+        _section_text = "\n".join(index_lines)
+        _est_tokens = len(_section_text) // 4
+        if _est_tokens > 4000:
+            logger.warning(
+                "Skills catalog prompt section is ~%d tokens (%d skills). "
+                "This may consume significant context budget. Consider "
+                "disabling unused skills or splitting into optional-skills.",
+                _est_tokens, _total_skills,
+            )
 
         result = (
             "## Skills (mandatory)\n"
