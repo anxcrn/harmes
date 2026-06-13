@@ -105,4 +105,23 @@ describe('composer IME composition — send button visibility (#39614)', () => {
       expect(hasPayload).toBe(false)
     }
   })
+
+  it('Korean IME (#44278): does not drop final syllable when Enter submits', async () => {
+    let hasPayload = false
+    const { getByTestId } = render(<Harness onPayload={p => (hasPayload = p)} />)
+    const editor = getByTestId('editor')
+
+    await act(async () => {
+      fireEvent.compositionStart(editor)
+      editor.textContent = '안'
+      fireEvent.input(editor)
+      editor.textContent = '안녕'
+      fireEvent.input(editor)
+      fireEvent.keyDown(editor, { keyCode: 229, isComposing: true })
+      fireEvent.compositionEnd(editor)
+    })
+
+    expect(editor.textContent).toBe('안녕')
+    expect(hasPayload).toBe(true)
+  })
 })
