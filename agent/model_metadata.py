@@ -253,7 +253,8 @@ DEFAULT_CONTEXT_LENGTHS = {
     "mimo-v2.5": 1048576,
     "mimo-v2-omni": 262144,
     "mimo-v2-flash": 262144,
-    "zai-org/GLM-5": 202752,
+    "glm-5.2": 1_000_000,
+    "glm": 202752,
 }
 
 # xAI Grok models that ACCEPT the `reasoning.effort` parameter on
