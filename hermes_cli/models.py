@@ -254,6 +254,12 @@ _PROVIDER_MODELS: dict[str, list[str]] = {
         # aren't stuck with a slug cloudcode-pa 404s for them.
         "gemini-3-flash-preview",
         "gemini-3.5-flash",
+        # 2.5 family is served by Code Assist standard-tier licenses where the
+        # gemini-3 *-preview slugs may still 404 (entitlement varies per
+        # project). Keep them in the curated list so those users still get a
+        # working pro/flash option in the picker and as a fallback target.
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
     ],
     "zai": [
         "glm-5.1",
