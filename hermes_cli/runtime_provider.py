@@ -100,6 +100,51 @@ def _detect_api_mode_for_url(base_url: str) -> Optional[str]:
     return None
 
 
+def _sanitize_custom_headers(raw_headers: Any) -> Dict[str, str]:
+    """Return sanitized provider-level custom headers."""
+    if not isinstance(raw_headers, dict):
+        return {}
+    sanitized: Dict[str, str] = {}
+    for key, value in raw_headers.items():
+        header_key = str(key).strip() if key else ""
+        header_value = str(value).strip() if value is not None else ""
+        if header_key and header_value:
+            sanitized[header_key] = header_value
+    return sanitized
+
+
+def _attach_custom_headers(result: Dict[str, Any], raw_headers: Any) -> None:
+    """Attach sanitized provider-level custom headers as SDK default_headers."""
+    sanitized = _sanitize_custom_headers(raw_headers)
+    if sanitized:
+        result["default_headers"] = sanitized
+
+
+def _find_custom_provider_by_base_url(base_url: str) -> Optional[Dict[str, Any]]:
+    """Find a custom provider entry by endpoint URL.
+
+    This covers routes that resolve as bare ``custom`` with an explicit base_url
+    (for example direct aliases or model-switch state) where the named provider
+    slug is no longer available but the endpoint URL still identifies the
+    configured provider.
+    """
+    target = (base_url or "").strip().rstrip("/")
+    if not target:
+        return None
+    try:
+        config = load_config()
+        entries = get_compatible_custom_providers(config)
+    except Exception:
+        return None
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        candidate = str(entry.get("base_url") or entry.get("api") or entry.get("url") or "").strip().rstrip("/")
+        if candidate == target:
+            return entry
+    return None
+
+
 def _host_derived_api_key(base_url: str) -> str:
     """Look up `<VENDOR>_API_KEY` in the env, derived from the base URL host.
 
@@ -554,6 +599,7 @@ def _get_named_custom_provider(requested_provider: str) -> Optional[Dict[str, An
                         "base_url": base_url.strip(),
                         "api_key": resolved_api_key,
                         "model": entry.get("default_model", ""),
+                        "custom_headers": entry.get("custom_headers"),
                     }
                     extra_body = entry.get("extra_body")
                     if isinstance(extra_body, dict):
@@ -583,6 +629,7 @@ def _get_named_custom_provider(requested_provider: str) -> Optional[Dict[str, An
                             "base_url": base_url.strip(),
                             "api_key": resolved_api_key,
                             "model": entry.get("default_model", ""),
+                            "custom_headers": entry.get("custom_headers"),
                         }
                         extra_body = entry.get("extra_body")
                         if isinstance(extra_body, dict):
@@ -640,6 +687,9 @@ def _get_named_custom_provider(requested_provider: str) -> Optional[Dict[str, An
         model_name = str(entry.get("model", "") or "").strip()
         if model_name:
             result["model"] = model_name
+        custom_headers = entry.get("custom_headers")
+        if custom_headers and isinstance(custom_headers, dict):
+            result["custom_headers"] = custom_headers
         _lift_max_output_tokens(entry, result)
         return result
 
@@ -699,10 +749,13 @@ def _resolve_named_custom_runtime(
         if pool_result:
             pool_result["source"] = "direct-alias"
             return pool_result
+        matched_provider = _find_custom_provider_by_base_url(base_url)
         _da_is_openai_url   = base_url_host_matches(base_url, "openai.com") or base_url_host_matches(base_url, "openai.azure.com")
         _da_is_openrouter   = base_url_host_matches(base_url, "openrouter.ai")
         api_key_candidates = [
             (explicit_api_key or "").strip(),
+            str((matched_provider or {}).get("api_key", "") or "").strip(),
+            os.getenv(str((matched_provider or {}).get("key_env", "") or "").strip(), "").strip(),
             # Gate env key fallbacks on authoritative hosts (#28660)
             (os.getenv("OPENAI_API_KEY", "").strip()     if _da_is_openai_url else ""),
             (os.getenv("OPENROUTER_API_KEY", "").strip() if _da_is_openrouter  else ""),
@@ -715,14 +768,19 @@ def _resolve_named_custom_runtime(
             (c for c in api_key_candidates if has_usable_secret(c)),
             "",
         ) or "no-key-required"
-        return {
+        result = {
             "provider": "custom",
-            "api_mode": _detect_api_mode_for_url(base_url) or "chat_completions",
+            "api_mode": (matched_provider or {}).get("api_mode") or _detect_api_mode_for_url(base_url) or "chat_completions",
             "base_url": base_url,
             "api_key": api_key,
             "source": "direct-alias",
             "requested_provider": requested_provider,
         }
+        if matched_provider and matched_provider.get("model"):
+            result["model"] = matched_provider["model"]
+        if matched_provider:
+            _attach_custom_headers(result, matched_provider.get("custom_headers"))
+        return result
 
     custom_provider = _get_named_custom_provider(requested_provider)
     if not custom_provider:
@@ -743,6 +801,7 @@ def _resolve_named_custom_runtime(
         model_name = custom_provider.get("model")
         if model_name:
             pool_result["model"] = model_name
+        _attach_custom_headers(pool_result, custom_provider.get("custom_headers"))
         if isinstance(custom_provider.get("max_output_tokens"), int):
             pool_result["max_output_tokens"] = custom_provider["max_output_tokens"]
         request_overrides = _custom_provider_request_overrides(custom_provider)
@@ -782,6 +841,10 @@ def _resolve_named_custom_runtime(
     # provider name differs from the actual model string the API expects.
     if custom_provider.get("model"):
         result["model"] = custom_provider["model"]
+    # Propagate provider-specific custom headers (from
+    # custom_providers[].custom_headers or providers[].custom_headers in
+    # config.yaml).
+    _attach_custom_headers(result, custom_provider.get("custom_headers"))
     if isinstance(custom_provider.get("max_output_tokens"), int):
         result["max_output_tokens"] = custom_provider["max_output_tokens"]
     request_overrides = _custom_provider_request_overrides(custom_provider)
