@@ -114,6 +114,75 @@ def test_bot_state_ignores_blank_text(tmp_path):
     assert "Unknown: text but no speaker" in (tmp_path / "s" / "transcript.txt").read_text()
 
 
+def test_bot_state_writes_caption_debug_for_unknown_speaker(tmp_path):
+    from plugins.google_meet.meet_bot import _BotState
+
+    state = _BotState(out_dir=tmp_path / "s", meeting_id="x-y-z",
+                      url="https://meet.google.com/x-y-z")
+    speaker_debug = {
+        "candidates": [
+            {"selector": "[aria-label]", "raw": "Switch account", "clean": ""},
+            {"selector": "[aria-label*='speaking']", "raw": "", "clean": ""},
+        ]
+    }
+
+    state.record_caption(
+        "",
+        "text but no speaker",
+        speaker_source="unresolved",
+        speaker_debug=speaker_debug,
+    )
+
+    status = json.loads((tmp_path / "s" / "status.json").read_text())
+    assert status["lastSpeakerSource"] == "unresolved"
+    assert status["lastSpeakerCandidates"] == speaker_debug["candidates"]
+    assert status["captionDebugPath"].endswith("caption_debug.jsonl")
+
+    debug_lines = (tmp_path / "s" / "caption_debug.jsonl").read_text().splitlines()
+    assert len(debug_lines) == 1
+    debug = json.loads(debug_lines[0])
+    assert debug["speakerSource"] == "unresolved"
+    assert debug["speakerDebug"] == speaker_debug
+
+
+def test_caption_observer_uses_active_speaker_fallback():
+    from plugins.google_meet.meet_bot import _CAPTION_OBSERVER_JS
+
+    assert "function inferActiveSpeaker" in _CAPTION_OBSERVER_JS
+    assert "__hermesMeetLastSpeaker" in _CAPTION_OBSERVER_JS
+    assert '[aria-label*="speaking" i]' in _CAPTION_OBSERVER_JS
+    assert "inferActiveSpeaker()" in _CAPTION_OBSERVER_JS
+
+
+def test_caption_observer_filters_account_chrome_from_speaker_fallback():
+    from plugins.google_meet.meet_bot import _CAPTION_OBSERVER_JS
+
+    assert "switch account" in _CAPTION_OBSERVER_JS.lower()
+    assert "getting ready" in _CAPTION_OBSERVER_JS.lower()
+    assert "you'll be able to join in just a moment" in _CAPTION_OBSERVER_JS.lower()
+    assert "speakerDebug" in _CAPTION_OBSERVER_JS
+
+
+def test_caption_observer_has_visible_body_caption_fallback():
+    from plugins.google_meet.meet_bot import _CAPTION_OBSERVER_JS
+
+    assert "function inferParticipantNames" in _CAPTION_OBSERVER_JS
+    assert "function scanDocumentFallback" in _CAPTION_OBSERVER_JS
+    assert "Open caption settings" in _CAPTION_OBSERVER_JS
+    assert r"Pin\s+(.+?)\s+to your main screen" in _CAPTION_OBSERVER_JS
+    assert "scanDocumentFallback()" in _CAPTION_OBSERVER_JS
+
+
+def test_caption_observer_strips_meet_controls_from_body_fallback():
+    from plugins.google_meet.meet_bot import _CAPTION_OBSERVER_JS
+
+    assert "function trimCaptionChrome" in _CAPTION_OBSERVER_JS
+    assert "keyboard_arrow_up Audio settings" in _CAPTION_OBSERVER_JS
+    assert "Turn on microphone" in _CAPTION_OBSERVER_JS
+    assert "Meeting tools" in _CAPTION_OBSERVER_JS
+    assert "trimCaptionChrome(text)" in _CAPTION_OBSERVER_JS
+
+
 def test_parse_duration():
     from plugins.google_meet.meet_bot import _parse_duration
 
@@ -184,6 +253,7 @@ def test_start_spawns_subprocess_and_writes_active_pointer(tmp_path):
     assert active is not None
     assert active["pid"] == 99999
     assert active["meeting_id"] == "abc-defg-hij"
+    assert active["duration"] == "15m"
 
 
 def test_transcript_reads_last_n_lines(tmp_path):
@@ -213,9 +283,16 @@ def test_transcript_reads_last_n_lines(tmp_path):
 def test_stop_signals_process_and_clears_pointer(tmp_path):
     from plugins.google_meet import process_manager as pm
 
+    out_dir = tmp_path / "x-y-z"
+    out_dir.mkdir()
+    (out_dir / "status.json").write_text(json.dumps({
+        "meetingId": "x-y-z",
+        "exited": False,
+        "leaveReason": None,
+    }))
     pm._write_active({
         "pid": 11111, "meeting_id": "x-y-z",
-        "out_dir": str(tmp_path / "x-y-z"),
+        "out_dir": str(out_dir),
         "url": "https://meet.google.com/x-y-z",
         "started_at": 0,
     })
@@ -238,6 +315,9 @@ def test_stop_signals_process_and_clears_pointer(tmp_path):
 
     assert res["ok"] is True
     assert (11111, signal.SIGTERM) in sent
+    status = json.loads((out_dir / "status.json").read_text())
+    assert status["exited"] is True
+    assert status["leaveReason"] == "requested"
     # .active.json cleared
     assert pm._read_active() is None
 
@@ -319,10 +399,20 @@ def test_on_session_end_stops_live_bot():
     from plugins.google_meet import _on_session_end
     from plugins.google_meet import pm
 
-    with patch.object(pm, "status", return_value={"ok": True, "alive": True}), \
+    with patch.object(pm, "status", return_value={"ok": True, "alive": True, "duration": None}), \
          patch.object(pm, "stop") as stop_mock:
         _on_session_end()
-    stop_mock.assert_called_once()
+    stop_mock.assert_called_once_with(reason="session ended")
+
+
+def test_on_session_end_keeps_duration_limited_bot_running():
+    from plugins.google_meet import _on_session_end
+    from plugins.google_meet import pm
+
+    with patch.object(pm, "status", return_value={"ok": True, "alive": True, "duration": "20m"}), \
+         patch.object(pm, "stop") as stop_mock:
+        _on_session_end()
+    stop_mock.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -476,6 +566,55 @@ def test_meet_join_accepts_realtime_mode():
     assert start_mock.call_args.kwargs["mode"] == "realtime"
 
 
+def test_meet_join_passes_default_auth_state_when_saved():
+    from plugins.google_meet.tools import handle_meet_join
+
+    auth_path = Path(os.environ["HERMES_HOME"]) / "workspace" / "meetings" / "auth.json"
+    auth_path.parent.mkdir(parents=True, exist_ok=True)
+    auth_path.write_text(json.dumps({"cookies": [], "origins": []}))
+
+    with patch("plugins.google_meet.tools.check_meet_requirements", return_value=True), \
+         patch("plugins.google_meet.tools.pm.start", return_value={"ok": True, "meeting_id": "x-y-z"}) as start_mock:
+        out = json.loads(handle_meet_join({
+            "url": "https://meet.google.com/abc-defg-hij",
+        }))
+
+    assert out["success"] is True
+    assert start_mock.call_args.kwargs["auth_state"] == str(auth_path)
+
+
+def test_meet_join_defaults_duration_so_notetaking_survives_session_end():
+    """meet_join without an explicit duration must still get a bounded duration.
+
+    Otherwise session-end cleanup can reap the durationless bot immediately
+    after the tool response.
+    """
+    from plugins.google_meet.tools import handle_meet_join
+
+    with patch("plugins.google_meet.tools.check_meet_requirements", return_value=True), \
+         patch("plugins.google_meet.tools.pm.start", return_value={"ok": True, "meeting_id": "x-y-z"}) as start_mock:
+        out = json.loads(handle_meet_join({
+            "url": "https://meet.google.com/abc-defg-hij",
+        }))
+
+    assert out["success"] is True
+    assert start_mock.call_args.kwargs["duration"] == "120m"
+
+
+def test_meet_join_honors_explicit_duration():
+    from plugins.google_meet.tools import handle_meet_join
+
+    with patch("plugins.google_meet.tools.check_meet_requirements", return_value=True), \
+         patch("plugins.google_meet.tools.pm.start", return_value={"ok": True, "meeting_id": "x-y-z"}) as start_mock:
+        out = json.loads(handle_meet_join({
+            "url": "https://meet.google.com/abc-defg-hij",
+            "duration": "15m",
+        }))
+
+    assert out["success"] is True
+    assert start_mock.call_args.kwargs["duration"] == "15m"
+
+
 def test_meet_join_rejects_bad_mode():
     from plugins.google_meet.tools import handle_meet_join
 
@@ -626,11 +765,14 @@ def test_bot_state_exposes_v2_telemetry_fields(tmp_path):
         "realtime", "realtimeReady", "realtimeDevice",
         "audioBytesOut", "lastAudioOutAt", "lastBargeInAt",
         "joinAttemptedAt", "leaveReason",
+        "phase", "lastHeartbeatAt", "lastProgressAt",
+        "stalledReason", "lastUiText", "lastUrl",
     ):
         assert key in status, f"missing v2 telemetry key: {key}"
     assert status["realtime"] is False
     assert status["realtimeReady"] is False
     assert status["audioBytesOut"] == 0
+    assert status["phase"] == "starting"
 
     # Setting them flushes them.
     state.set(realtime=True, realtime_ready=True, audio_bytes_out=1024,
@@ -640,6 +782,28 @@ def test_bot_state_exposes_v2_telemetry_fields(tmp_path):
     assert status["realtimeReady"] is True
     assert status["audioBytesOut"] == 1024
     assert status["leaveReason"] == "lobby_timeout"
+
+
+def test_bot_state_heartbeat_flushes_phase_and_diagnostics(tmp_path):
+    from plugins.google_meet.meet_bot import _BotState
+
+    state = _BotState(out_dir=tmp_path / "s", meeting_id="x-y-z",
+                      url="https://meet.google.com/x-y-z")
+    before = json.loads((tmp_path / "s" / "status.json").read_text())["lastHeartbeatAt"]
+
+    state.heartbeat(
+        phase="stalled",
+        stalled_reason="no admission progress",
+        last_ui_text="Waiting for someone to let you in",
+        last_url="https://meet.google.com/x-y-z",
+    )
+
+    status = json.loads((tmp_path / "s" / "status.json").read_text())
+    assert status["phase"] == "stalled"
+    assert status["stalledReason"] == "no admission progress"
+    assert status["lastUiText"] == "Waiting for someone to let you in"
+    assert status["lastUrl"] == "https://meet.google.com/x-y-z"
+    assert status["lastHeartbeatAt"] >= before
 
 
 # ---------------------------------------------------------------------------
@@ -675,6 +839,89 @@ def test_detect_admission_true_when_probe_returns_true():
     assert _detect_admission(_FakePage()) is True
 
 
+def test_detect_admission_true_from_rich_probe_dict():
+    from plugins.google_meet.meet_bot import _detect_admission
+
+    class _FakePage:
+        def evaluate(self, _js):
+            return {"inCall": True, "waitingLobby": False, "denied": False}
+
+    assert _detect_admission(_FakePage()) is True
+
+
+def test_detect_admission_false_when_probe_is_still_prejoin():
+    from plugins.google_meet.meet_bot import _detect_admission
+
+    class _FakePage:
+        def evaluate(self, _js):
+            return {
+                "inCall": True,
+                "waitingLobby": False,
+                "denied": False,
+                "preJoin": True,
+                "text": "Getting ready... You'll be able to join in just a moment",
+            }
+
+    assert _detect_admission(_FakePage()) is False
+
+
+def test_classify_meet_ui_blocks_getting_ready_page():
+    from plugins.google_meet.meet_bot import _classify_meet_ui
+
+    result = _classify_meet_ui(
+        "Getting ready... You'll be able to join in just a moment",
+        in_call_control=True,
+        url="https://meet.google.com/abc-defg-hij",
+    )
+
+    assert result["inCall"] is False
+    assert result["preJoin"] is True
+
+
+def test_classify_meet_ui_blocks_ready_to_join_page_with_media_prompt():
+    from plugins.google_meet.meet_bot import _classify_meet_ui
+
+    result = _classify_meet_ui(
+        (
+            "mic Show more info videocam Show more info Ready to join? "
+            "Alex Lee and Morgan Patel are in this call Join now "
+            "Do you want people to see and hear you in the meeting? "
+            "Continue without microphone and camera"
+        ),
+        in_call_control=True,
+        url="https://meet.google.com/abc-defg-hij",
+    )
+
+    assert result["inCall"] is False
+    assert result["preJoin"] is True
+
+
+def test_classify_meet_ui_blocks_landing_page_after_meet_error():
+    from plugins.google_meet.meet_bot import _classify_meet_ui
+
+    result = _classify_meet_ui(
+        "Meet Secure video conferencing for everyone New meeting Join",
+        in_call_text=True,
+        url="https://meet.google.com/landing",
+    )
+
+    assert result["inCall"] is False
+    assert result["landing"] is True
+
+
+def test_classify_meet_ui_blocks_could_not_start_video_call_error():
+    from plugins.google_meet.meet_bot import _classify_meet_ui
+
+    result = _classify_meet_ui(
+        "Couldn't start the video call because of an error",
+        in_call_control=True,
+        url="https://meet.google.com/landing",
+    )
+
+    assert result["inCall"] is False
+    assert result["callError"] is True
+
+
 def test_detect_denied_returns_false_on_error():
     from plugins.google_meet.meet_bot import _detect_denied
 
@@ -682,6 +929,316 @@ def test_detect_denied_returns_false_on_error():
         def evaluate(self, _js): raise RuntimeError("boom")
 
     assert _detect_denied(_FakePage()) is False
+
+
+def test_detect_denied_true_from_rich_probe_dict():
+    from plugins.google_meet.meet_bot import _detect_denied
+
+    class _FakePage:
+        def evaluate(self, _js):
+            return {"inCall": False, "waitingLobby": False, "denied": True}
+
+    assert _detect_denied(_FakePage()) is True
+
+
+def test_compute_meet_phase_marks_join_attempt_as_stalled(tmp_path):
+    from plugins.google_meet.meet_bot import _BotState, _compute_meet_phase
+
+    state = _BotState(
+        out_dir=tmp_path / "meet",
+        meeting_id="abc-defg-hij",
+        url="https://meet.google.com/abc-defg-hij",
+    )
+    state.set(join_attempted_at=100.0)
+
+    phase, reason = _compute_meet_phase(state, now=205.0, stall_after=90.0)
+
+    assert phase == "stalled"
+    assert "no admission" in reason
+
+
+def test_compute_meet_phase_reports_capturing_after_transcript(tmp_path):
+    from plugins.google_meet.meet_bot import _BotState, _compute_meet_phase
+
+    state = _BotState(
+        out_dir=tmp_path / "meet",
+        meeting_id="abc-defg-hij",
+        url="https://meet.google.com/abc-defg-hij",
+    )
+    state.set(in_call=True, joined_at=100.0)
+    state.record_caption("Alice", "hello")
+
+    phase, reason = _compute_meet_phase(state, now=110.0, stall_after=90.0)
+
+    assert phase == "capturing"
+    assert reason is None
+
+
+def test_should_probe_admission_until_first_caption(tmp_path):
+    from plugins.google_meet.meet_bot import _BotState, _should_probe_admission
+
+    state = _BotState(
+        out_dir=tmp_path / "meet",
+        meeting_id="abc-defg-hij",
+        url="https://meet.google.com/abc-defg-hij",
+    )
+    state.set(in_call=True, joined_at=100.0)
+
+    assert _should_probe_admission(state, now=105.0, last_admission_check=100.0) is True
+
+    state.record_caption("Alice", "hello")
+
+    assert _should_probe_admission(state, now=110.0, last_admission_check=105.0) is False
+
+
+def test_apply_admission_probe_revokes_prejoin_false_positive(tmp_path):
+    from plugins.google_meet.meet_bot import _BotState, _apply_admission_probe
+
+    state = _BotState(
+        out_dir=tmp_path / "meet",
+        meeting_id="abc-defg-hij",
+        url="https://meet.google.com/abc-defg-hij",
+    )
+    state.set(in_call=True, joined_at=100.0)
+
+    admitted, terminal = _apply_admission_probe(
+        state,
+        {
+            "inCall": False,
+            "preJoin": True,
+            "waitingLobby": False,
+            "denied": False,
+            "text": "Getting ready... You'll be able to join in just a moment",
+        },
+        now=105.0,
+        lobby_deadline=400.0,
+    )
+
+    assert admitted is False
+    assert terminal is False
+    assert state.in_call is False
+    assert state.joined_at is None
+    assert state.phase == "joining"
+
+
+def test_apply_admission_probe_exits_when_meet_returns_to_landing(tmp_path):
+    from plugins.google_meet.meet_bot import _BotState, _apply_admission_probe
+
+    state = _BotState(
+        out_dir=tmp_path / "meet",
+        meeting_id="abc-defg-hij",
+        url="https://meet.google.com/abc-defg-hij",
+    )
+    state.set(join_attempted_at=100.0, in_call=True, joined_at=105.0)
+
+    admitted, terminal = _apply_admission_probe(
+        state,
+        {
+            "inCall": False,
+            "landing": True,
+            "waitingLobby": False,
+            "denied": False,
+            "text": "Meet Secure video conferencing for everyone New meeting Join",
+            "url": "https://meet.google.com/landing",
+        },
+        now=110.0,
+        lobby_deadline=400.0,
+    )
+
+    assert admitted is False
+    assert terminal is True
+    assert state.in_call is False
+    assert state.joined_at is None
+    assert state.leave_reason == "meet_landing"
+    assert "landing" in state.error
+    assert state.phase == "exited"
+
+
+def test_apply_admission_probe_tolerates_single_transient_call_error(tmp_path):
+    """A one-off Meet "couldn't start the video call" flash must not kill a live session.
+
+    Google Meet routinely shows this banner transiently while the call is in
+    fact healthy (3 named participants, mic/cam off were observed in the live
+    failure). A single observation must not be treated as terminal.
+    """
+    from plugins.google_meet.meet_bot import _BotState, _apply_admission_probe
+
+    state = _BotState(
+        out_dir=tmp_path / "meet",
+        meeting_id="abc-defg-hij",
+        url="https://meet.google.com/abc-defg-hij",
+    )
+    state.set(join_attempted_at=100.0, in_call=True, joined_at=105.0)
+
+    admitted, terminal = _apply_admission_probe(
+        state,
+        {
+            "inCall": False,
+            "callError": True,
+            "waitingLobby": False,
+            "denied": False,
+            "text": "Couldn't start the video call because of an error",
+            "url": "https://meet.google.com/abc-defg-hij",
+        },
+        now=110.0,
+        lobby_deadline=400.0,
+        call_error_strike_limit=3,
+    )
+
+    assert terminal is False
+    assert state.in_call is True
+    assert state.joined_at == 105.0
+    assert state.leave_reason is None
+    assert state.phase != "exited"
+    assert state.call_error_strikes == 1
+
+
+def test_apply_admission_probe_resets_call_error_strikes_when_cleared(tmp_path):
+    """Strikes reset once Meet stops reporting the error, so a later flash starts fresh."""
+    from plugins.google_meet.meet_bot import _BotState, _apply_admission_probe
+
+    state = _BotState(
+        out_dir=tmp_path / "meet",
+        meeting_id="abc-defg-hij",
+        url="https://meet.google.com/abc-defg-hij",
+    )
+    state.set(join_attempted_at=100.0, in_call=True, joined_at=105.0)
+
+    error_probe = {
+        "inCall": False,
+        "callError": True,
+        "text": "Couldn't start the video call because of an error",
+        "url": "",
+    }
+    for now in (110.0, 113.0):
+        _apply_admission_probe(
+            state, error_probe, now=now, lobby_deadline=400.0, call_error_strike_limit=3,
+        )
+    assert state.call_error_strikes == 2
+
+    # A clean in-call probe clears the count — the error was transient.
+    _apply_admission_probe(
+        state,
+        {"inCall": True, "callError": False, "text": "Meeting details", "url": ""},
+        now=116.0,
+        lobby_deadline=400.0,
+        call_error_strike_limit=3,
+    )
+    assert state.call_error_strikes == 0
+    assert state.in_call is True
+
+
+def test_apply_admission_probe_exits_on_persistent_call_start_error(tmp_path):
+    """Before ever being admitted, a call error persisting past the strike limit
+    is terminal — the call genuinely won't start."""
+    from plugins.google_meet.meet_bot import _BotState, _apply_admission_probe
+
+    state = _BotState(
+        out_dir=tmp_path / "meet",
+        meeting_id="abc-defg-hij",
+        url="https://meet.google.com/abc-defg-hij",
+    )
+    state.set(join_attempted_at=100.0)  # never admitted
+
+    probe = {
+        "inCall": False,
+        "callError": True,
+        "waitingLobby": False,
+        "denied": False,
+        "text": "Couldn't start the video call because of an error",
+        "url": "https://meet.google.com/landing",
+    }
+
+    terminal = False
+    for now in (110.0, 113.0, 116.0):
+        _, terminal = _apply_admission_probe(
+            state, probe, now=now, lobby_deadline=400.0, call_error_strike_limit=3,
+        )
+
+    assert state.ever_admitted is False
+    assert terminal is True
+    assert state.in_call is False
+    assert state.joined_at is None
+    assert state.leave_reason == "meet_error"
+    assert "error" in state.error
+    assert state.phase == "exited"
+
+
+def test_apply_admission_probe_ignores_call_error_once_admitted(tmp_path):
+    """Once admitted (participants visible / in the call), a transient
+    'couldn't start the video call' overlay must NOT end the session.
+
+    Regression: the live bot reached a healthy in-call state (3 named
+    participants in lastUiText, mic/cam off) and then bailed at ~60s on this
+    overlay before captions could enable.
+    """
+    from plugins.google_meet.meet_bot import _BotState, _apply_admission_probe
+
+    state = _BotState(
+        out_dir=tmp_path / "meet",
+        meeting_id="abc-defg-hij",
+        url="https://meet.google.com/abc-defg-hij",
+    )
+    state.set(join_attempted_at=100.0)
+
+    admitted, _ = _apply_admission_probe(
+        state,
+        {"inCall": True, "callError": False, "text": "Meeting details", "url": ""},
+        now=105.0,
+        lobby_deadline=400.0,
+        call_error_strike_limit=3,
+    )
+    assert admitted is True
+    assert state.ever_admitted is True
+
+    err = {
+        "inCall": False,
+        "callError": True,
+        "text": "Couldn't start the video call because of an error",
+        "url": "",
+    }
+    terminal = False
+    for now in (108.0, 111.0, 114.0, 117.0, 120.0):
+        _, terminal = _apply_admission_probe(
+            state, err, now=now, lobby_deadline=400.0, call_error_strike_limit=3,
+        )
+
+    assert terminal is False
+    assert state.leave_reason != "meet_error"
+    assert state.call_error_strikes == 0
+
+
+def test_should_retry_captions_after_join_attempt_even_before_admission_flag(tmp_path):
+    from plugins.google_meet.meet_bot import _BotState, _should_retry_caption_enable
+
+    state = _BotState(
+        out_dir=tmp_path / "meet",
+        meeting_id="abc-defg-hij",
+        url="https://meet.google.com/abc-defg-hij",
+    )
+    state.set(join_attempted_at=100.0)
+
+    assert _should_retry_caption_enable(
+        state,
+        now=105.0,
+        last_caption_enable_check=100.0,
+    ) is True
+
+
+def test_should_not_retry_captions_before_join_attempt_or_admission(tmp_path):
+    from plugins.google_meet.meet_bot import _BotState, _should_retry_caption_enable
+
+    state = _BotState(
+        out_dir=tmp_path / "meet",
+        meeting_id="abc-defg-hij",
+        url="https://meet.google.com/abc-defg-hij",
+    )
+
+    assert _should_retry_caption_enable(
+        state,
+        now=105.0,
+        last_caption_enable_check=100.0,
+    ) is False
 
 
 # ---------------------------------------------------------------------------
@@ -811,3 +1368,339 @@ def test_cmd_install_realtime_skips_when_deps_present(capsys):
     assert sudo_calls == [], f"unexpected sudo invocation: {sudo_calls}"
     out = capsys.readouterr().out
     assert "already installed" in out
+
+
+def test_meet_proxy_env_adds_chromium_proxy_arg(monkeypatch):
+    from plugins.google_meet.meet_bot import _apply_meet_proxy_args
+
+    args = []
+    monkeypatch.setenv("HERMES_MEET_PROXY_SERVER", "http://proxy.example:8080")
+
+    _apply_meet_proxy_args(args)
+
+    assert args == ["--proxy-server=http://proxy.example:8080"]
+
+
+def test_transcribe_browser_config_uses_fake_media_devices_without_permissions(monkeypatch):
+    from plugins.google_meet.meet_bot import _build_browser_launch_config
+
+    monkeypatch.delenv("HERMES_MEET_PROXY_SERVER", raising=False)
+
+    chrome_args, permissions = _build_browser_launch_config(realtime_enabled=False)
+
+    assert "--use-fake-device-for-media-stream" in chrome_args
+    assert "--use-fake-ui-for-media-stream" not in chrome_args
+    assert permissions == []
+
+
+def test_realtime_browser_config_requests_microphone_with_fake_media(monkeypatch):
+    from plugins.google_meet.meet_bot import _build_browser_launch_config
+
+    monkeypatch.delenv("HERMES_MEET_PROXY_SERVER", raising=False)
+
+    chrome_args, permissions = _build_browser_launch_config(realtime_enabled=True)
+
+    assert "--use-fake-ui-for-media-stream" in chrome_args
+    assert "--use-fake-device-for-media-stream" in chrome_args
+    assert permissions == ["microphone"]
+
+
+def test_enable_captions_clicks_visible_turn_on_captions_button_before_keyboard():
+    from plugins.google_meet.meet_bot import _enable_captions
+
+    clicked = []
+    pressed = []
+
+    class _Button:
+        @property
+        def first(self):
+            return self
+
+        def count(self):
+            return 1
+
+        def is_visible(self):
+            return True
+
+        def click(self, **_kwargs):
+            clicked.append("captions")
+
+    class _Keyboard:
+        def press(self, key):
+            pressed.append(key)
+
+    class _Page:
+        keyboard = _Keyboard()
+
+        def get_by_role(self, role, *, name, **_kwargs):
+            assert role == "button"
+            assert name.search("Turn on captions (c)")
+            return _Button()
+
+    assert _enable_captions(_Page()) is True
+    assert clicked == ["captions"]
+    assert pressed == []
+
+
+def test_enable_captions_uses_playwright_keyboard_press():
+    from plugins.google_meet.meet_bot import _enable_captions
+
+    pressed = []
+    evaluated = []
+
+    class _Keyboard:
+        def press(self, key):
+            pressed.append(key)
+
+    class _Page:
+        keyboard = _Keyboard()
+
+        def evaluate(self, script):
+            evaluated.append(script)
+
+    assert _enable_captions(_Page()) is True
+    assert pressed == ["c"]
+    assert evaluated == []
+
+
+def test_enable_captions_can_skip_shortcut_when_controls_are_missing():
+    from plugins.google_meet.meet_bot import _enable_captions
+
+    pressed = []
+    evaluated = []
+
+    class _Keyboard:
+        def press(self, key):
+            pressed.append(key)
+
+    class _Page:
+        keyboard = _Keyboard()
+
+        def evaluate(self, script):
+            evaluated.append(script)
+
+    assert _enable_captions(_Page(), allow_shortcut=False) is False
+    assert pressed == []
+    assert evaluated == []
+
+
+def test_retry_caption_enable_allows_shortcut_after_admission(tmp_path):
+    from plugins.google_meet.meet_bot import _BotState, _retry_caption_enable
+
+    pressed = []
+
+    class _Keyboard:
+        def press(self, key):
+            pressed.append(key)
+
+    class _Page:
+        keyboard = _Keyboard()
+
+    state = _BotState(
+        out_dir=tmp_path / "meet",
+        meeting_id="abc-defg-hij",
+        url="https://meet.google.com/abc-defg-hij",
+    )
+    state.set(in_call=True, joined_at=100.0)
+
+    assert _retry_caption_enable(_Page(), state) is True
+    assert pressed == ["c"]
+
+    status = json.loads((tmp_path / "meet" / "status.json").read_text())
+    assert status["captioning"] is True
+    assert status["captionsEnabledAttempted"] is True
+
+
+def test_retry_caption_enable_does_not_report_captioning_without_success(tmp_path):
+    from plugins.google_meet.meet_bot import _BotState, _retry_caption_enable
+
+    pressed = []
+
+    class _Keyboard:
+        def press(self, key):
+            pressed.append(key)
+
+    class _Page:
+        keyboard = _Keyboard()
+
+    state = _BotState(
+        out_dir=tmp_path / "meet",
+        meeting_id="abc-defg-hij",
+        url="https://meet.google.com/abc-defg-hij",
+    )
+    state.set(join_attempted_at=100.0)
+
+    assert _retry_caption_enable(_Page(), state) is False
+    assert pressed == []
+
+    status = json.loads((tmp_path / "meet" / "status.json").read_text())
+    assert status["captioning"] is False
+    assert status["captionsEnabledAttempted"] is False
+
+
+def test_click_join_returns_false_when_join_button_not_ready(tmp_path):
+    from plugins.google_meet.meet_bot import _BotState, _click_join
+
+    class _MissingButton:
+        @property
+        def first(self):
+            return self
+
+        def count(self):
+            return 0
+
+        def is_visible(self):
+            return False
+
+    class _Page:
+        def get_by_role(self, *_args, **_kwargs):
+            return _MissingButton()
+
+    state = _BotState(
+        out_dir=tmp_path / "meet",
+        meeting_id="abc-defg-hij",
+        url="https://meet.google.com/abc-defg-hij",
+    )
+
+    assert _click_join(_Page(), state) is False
+    assert state.lobby_waiting is False
+
+
+def test_click_join_returns_true_and_marks_lobby_for_ask_to_join(tmp_path):
+    from plugins.google_meet.meet_bot import _BotState, _click_join
+
+    clicked = []
+
+    class _Button:
+        def __init__(self, label):
+            self.label = label
+
+        @property
+        def first(self):
+            return self
+
+        def count(self):
+            return 1 if self.label == "Ask to join" else 0
+
+        def is_visible(self):
+            return self.label == "Ask to join"
+
+        def click(self, **_kwargs):
+            clicked.append(self.label)
+
+    class _Page:
+        def get_by_role(self, _role, *, name, **_kwargs):
+            return _Button(name)
+
+    state = _BotState(
+        out_dir=tmp_path / "meet",
+        meeting_id="abc-defg-hij",
+        url="https://meet.google.com/abc-defg-hij",
+    )
+
+    assert _click_join(_Page(), state) is True
+    assert clicked == ["Ask to join"]
+    assert state.lobby_waiting is True
+
+
+def test_click_join_handles_continue_without_media_gate_before_join_now(tmp_path):
+    from plugins.google_meet.meet_bot import _BotState, _click_join
+
+    clicked = []
+
+    class _Button:
+        def __init__(self, label):
+            self.label = label
+
+        @property
+        def first(self):
+            return self
+
+        def count(self):
+            return 1 if self.label in {"Continue without microphone and camera", "Join now"} else 0
+
+        def is_visible(self):
+            return self.label in {"Continue without microphone and camera", "Join now"}
+
+        def click(self, **_kwargs):
+            clicked.append(self.label)
+
+    class _Page:
+        def get_by_role(self, _role, *, name, **_kwargs):
+            return _Button(name)
+
+        def wait_for_timeout(self, _timeout):
+            clicked.append("wait")
+
+    state = _BotState(
+        out_dir=tmp_path / "meet",
+        meeting_id="abc-defg-hij",
+        url="https://meet.google.com/abc-defg-hij",
+    )
+
+    assert _click_join(_Page(), state) is True
+    assert clicked == ["Continue without microphone and camera", "wait", "Join now"]
+    assert state.lobby_waiting is False
+
+
+def test_disable_local_media_clicks_visible_turn_off_controls():
+    from plugins.google_meet.meet_bot import _disable_local_media
+
+    clicked = []
+
+    class _Button:
+        def __init__(self, label):
+            self.label = label
+
+        @property
+        def first(self):
+            return self
+
+        def count(self):
+            return 1 if self.label in {"Turn off microphone", "Turn off camera"} else 0
+
+        def is_visible(self):
+            return self.count() == 1
+
+        def click(self, **_kwargs):
+            clicked.append(self.label)
+
+    class _Page:
+        def get_by_role(self, _role, *, name, **_kwargs):
+            if name.search("Turn off microphone"):
+                return _Button("Turn off microphone")
+            if name.search("Turn off camera"):
+                return _Button("Turn off camera")
+            return _Button("missing")
+
+    assert _disable_local_media(_Page()) == 2
+    assert clicked == ["Turn off microphone", "Turn off camera"]
+
+
+def test_disable_local_media_ignores_already_off_controls():
+    from plugins.google_meet.meet_bot import _disable_local_media
+
+    clicked = []
+
+    class _MissingButton:
+        @property
+        def first(self):
+            return self
+
+        def count(self):
+            return 0
+
+        def is_visible(self):
+            return False
+
+        def click(self, **_kwargs):
+            clicked.append("unexpected")
+
+    class _Page:
+        def get_by_role(self, _role, *, name, **_kwargs):
+            assert not name.search("Turn on microphone")
+            assert not name.search("Turn on camera")
+            return _MissingButton()
+
+    assert _disable_local_media(_Page()) == 0
+    assert clicked == []
