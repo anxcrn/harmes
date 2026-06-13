@@ -403,6 +403,10 @@ class HonchoSessionManager:
                 "_synced": True,
             })
 
+        # Thread-seed injection: when a new Honcho session is created
+        # for a Matrix thread the agent spawned, inject the agent's
+        # own initial message so the next turn has context.
+        # Upstream: https://github.com/NousResearch/hermes-agent/issues/45493
         session = HonchoSession(
             key=key,
             user_peer_id=user_peer_id,
