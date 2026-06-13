@@ -2530,7 +2530,7 @@ DEFAULT_CONFIG = {
 
 
     # Config schema version - bump this when adding new required fields
-    "_config_version": 29,
+    "_config_version": 27,
 }
 
 # =============================================================================
