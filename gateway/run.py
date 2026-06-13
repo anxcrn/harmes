@@ -14312,6 +14312,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
                 cmd = approval_data.get("command", "")
                 desc = approval_data.get("description", "dangerous command")
+                risk_context = approval_data.get("risk_context") or ""
+                approval_desc = (
+                    f"{desc}\nRisk: {risk_context}"
+                    if risk_context
+                    else desc
+                )
 
                 # Prefer button-based approval when the adapter supports it.
                 # Check the *class* for the method, not the instance — avoids
@@ -14323,7 +14329,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 chat_id=_status_chat_id,
                                 command=cmd,
                                 session_key=_approval_session_key,
-                                description=desc,
+                                description=approval_desc,
                                 metadata=_status_thread_metadata,
                             ),
                             _loop_for_step,
@@ -14350,10 +14356,15 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 # Slack threads and reserved by Matrix clients.
                 _p = getattr(_status_adapter, "typed_command_prefix", "/")
                 cmd_preview = cmd[:200] + "..." if len(cmd) > 200 else cmd
+                reason_block = (
+                    f"Reason: {desc}\nRisk: {risk_context}\n\n"
+                    if risk_context
+                    else f"Reason: {desc}\n\n"
+                )
                 msg = (
                     f"⚠️ **Dangerous command requires approval:**\n"
                     f"```\n{cmd_preview}\n```\n"
-                    f"Reason: {desc}\n\n"
+                    f"{reason_block}"
                     f"Reply `{_p}approve` to execute, `{_p}approve session` to approve this pattern "
                     f"for the session, `{_p}approve always` to approve permanently, or `{_p}deny` to cancel."
                 )
