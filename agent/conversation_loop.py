@@ -3104,6 +3104,20 @@ def run_conversation(
                         "completed": False,
                         "failed": True,
                         "error": str(api_error),
+                        # Surface the classified reason here too — this is the
+                        # TERMINAL non-retryable path that hard billing errors
+                        # (HTTP 402, or a 429 carrying billing vocabulary like
+                        # "insufficient balance") fall through to once credential
+                        # rotation and fallback are exhausted (``is_client_error``
+                        # includes ``billing``; see the comment block above).
+                        # Without this, a kanban worker that hits a hard billing
+                        # wall before any tool work exits a generic ``1`` instead
+                        # of the billing-blocker sentinel, so the dispatcher
+                        # records a bare crash and re-spawns it against a depleted
+                        # balance (#41805). The retry-exhaustion return below
+                        # already stamps this; mirror it so the worker exit code
+                        # reflects the cause.
+                        "failure_reason": classified.reason.value,
                     }
 
                 if retry_count >= max_retries:
