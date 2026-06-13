@@ -52,6 +52,7 @@ MEET_URL_RE = re.compile(
 # Filenames the bot reads/writes in ``HERMES_MEET_OUT_DIR``.
 SAY_QUEUE_FILENAME = "say_queue.jsonl"
 SAY_PCM_FILENAME = "speaker.pcm"
+CALL_ERROR_STRIKE_LIMIT = 3
 
 
 def _is_safe_meet_url(url: str) -> bool:
@@ -93,12 +94,30 @@ class _BotState:
         self.captioning = False
         self.captions_enabled_attempted = False
         self.lobby_waiting = False
+        # Consecutive observations of Meet's transient "couldn't start the
+        # video call" banner. Reset whenever a probe no longer reports it; the
+        # bot only exits once it persists past the strike limit.
+        self.call_error_strikes = 0
+        # Sticky: set once the bot is admitted to the call. After admission a
+        # "couldn't start the video call" overlay is no longer terminal — the
+        # call is live (participants visible) and the overlay is a media-layer
+        # hiccup, not an admission failure.
+        self.ever_admitted = False
         self.join_attempted_at: Optional[float] = None
         self.joined_at: Optional[float] = None
         self.last_caption_at: Optional[float] = None
         self.transcript_lines = 0
         self.error: Optional[str] = None
         self.exited = False
+        now = time.time()
+        self.phase = "starting"
+        self.last_heartbeat_at = now
+        self.last_progress_at = now
+        self.stalled_reason: Optional[str] = None
+        self.last_ui_text: Optional[str] = None
+        self.last_url: Optional[str] = None
+        self.last_speaker_source: Optional[str] = None
+        self.last_speaker_candidates: list = []
         # v2 realtime fields.
         self.realtime = False
         self.realtime_ready = False
@@ -112,23 +131,53 @@ class _BotState:
         self._seen: set = set()
         out_dir.mkdir(parents=True, exist_ok=True)
         self.transcript_path = out_dir / "transcript.txt"
+        self.caption_debug_path = out_dir / "caption_debug.jsonl"
         self.status_path = out_dir / "status.json"
         self._flush()
 
     # -------- transcript ------------------------------------------------
 
-    def record_caption(self, speaker: str, text: str) -> None:
+    def record_caption(
+        self,
+        speaker: str,
+        text: str,
+        *,
+        speaker_source: Optional[str] = None,
+        speaker_debug: Optional[dict] = None,
+    ) -> None:
         """Append a caption line if we haven't seen this exact (speaker, text)."""
         speaker = (speaker or "").strip() or "Unknown"
         text = (text or "").strip()
         if not text:
             return
+        if speaker_source:
+            self.last_speaker_source = speaker_source
+        if isinstance(speaker_debug, dict):
+            candidates = speaker_debug.get("candidates")
+            if isinstance(candidates, list):
+                self.last_speaker_candidates = candidates[:20]
+            if speaker == "Unknown":
+                debug_line = {
+                    "ts": time.time(),
+                    "text": text[:300],
+                    "speakerSource": speaker_source,
+                    "speakerDebug": speaker_debug,
+                }
+                with self.caption_debug_path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(debug_line, ensure_ascii=True) + "\n")
         key = f"{speaker}|{text}"
         if key in self._seen:
             return
         self._seen.add(key)
         self.transcript_lines += 1
         self.last_caption_at = time.time()
+        self.last_progress_at = self.last_caption_at
+        self.phase = "capturing"
+        self.stalled_reason = None
+        if not self.in_call:
+            self.in_call = True
+            self.lobby_waiting = False
+            self.joined_at = self.last_caption_at
         ts = time.strftime("%H:%M:%S", time.localtime(self.last_caption_at))
         line = f"[{ts}] {speaker}: {text}\n"
         # Atomic-ish append — good enough for a single-writer.
@@ -154,6 +203,15 @@ class _BotState:
             "error": self.error,
             "exited": self.exited,
             "pid": os.getpid(),
+            "phase": self.phase,
+            "lastHeartbeatAt": self.last_heartbeat_at,
+            "lastProgressAt": self.last_progress_at,
+            "stalledReason": self.stalled_reason,
+            "lastUiText": self.last_ui_text,
+            "lastUrl": self.last_url,
+            "lastSpeakerSource": self.last_speaker_source,
+            "lastSpeakerCandidates": self.last_speaker_candidates,
+            "captionDebugPath": str(self.caption_debug_path),
             # v2 realtime telemetry.
             "realtime": self.realtime,
             "realtimeReady": self.realtime_ready,
@@ -170,6 +228,27 @@ class _BotState:
     def set(self, **kwargs) -> None:
         for k, v in kwargs.items():
             setattr(self, k, v)
+        if any(k in kwargs for k in ("join_attempted_at", "joined_at", "last_caption_at")):
+            self.last_progress_at = time.time()
+        self._flush()
+
+    def heartbeat(
+        self,
+        *,
+        phase: Optional[str] = None,
+        stalled_reason: Optional[str] = None,
+        last_ui_text: Optional[str] = None,
+        last_url: Optional[str] = None,
+    ) -> None:
+        if phase:
+            self.phase = phase
+        self.stalled_reason = stalled_reason
+        if last_ui_text is not None:
+            text = " ".join(str(last_ui_text).split())
+            self.last_ui_text = text[:1000]
+        if last_url is not None:
+            self.last_url = str(last_url)
+        self.last_heartbeat_at = time.time()
         self._flush()
 
 
@@ -186,16 +265,218 @@ _CAPTION_OBSERVER_JS = r"""
   if (window.__hermesMeetInstalled) return;
   window.__hermesMeetInstalled = true;
   window.__hermesMeetQueue = [];
+  window.__hermesMeetLastSpeaker = '';
+  window.__hermesMeetLastSpeakerAt = 0;
+  window.__hermesMeetLastFallbackText = '';
 
   const captionSelector = '[role="region"][aria-label*="aption" i], ' +
                           'div[jsname="YSxPC"], ' +  // legacy
                           'div[jsname="tgaKEf"]';    // current (Apr 2026)
 
+  function cleanSpeakerName(raw) {
+    let value = (raw || '').replace(/\s+/g, ' ').trim();
+    if (!value) return '';
+    const lower = value.toLowerCase();
+    if (
+      lower.includes('switch account') ||
+      lower.includes('getting ready') ||
+      lower.includes("you'll be able to join in just a moment") ||
+      lower.includes('meet.google.com') ||
+      lower.includes('@') ||
+      lower === 'you' ||
+      lower === 'unknown'
+    ) {
+      return '';
+    }
+    const patterns = [
+      /^(.+?)(?:,|\s+)(?:is\s+)?speaking\b/i,
+      /^(.+?)\s+\((?:speaking|is speaking)\)$/i,
+      /^(.+?)\s+(?:is\s+)?presenting\b/i,
+    ];
+    for (const pattern of patterns) {
+      const match = value.match(pattern);
+      if (match && match[1]) {
+        value = match[1].replace(/\s+/g, ' ').trim();
+        break;
+      }
+    }
+    value = value.replace(/\b(?:is\s+)?speaking\b/ig, '').trim();
+    value = value.replace(/\b(?:microphone|camera)\s+(?:is\s+)?(?:off|muted)\b/ig, '').trim();
+    value = value.replace(/[,.:\-]+$/g, '').trim();
+    if (!value || value.length > 80) return '';
+    return value;
+  }
+
+  function escapeRegExp(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function inferParticipantNames() {
+    const text = document.body ? document.body.innerText || '' : '';
+    const names = new Set();
+    const patterns = [
+      /Pin\s+(.+?)\s+to your main screen/g,
+      /More options for\s+(.+?)(?:\n|$)/g,
+    ];
+    for (const pattern of patterns) {
+      let match;
+      while ((match = pattern.exec(text)) !== null) {
+        const speaker = cleanSpeakerName(match[1]);
+        if (speaker) names.add(speaker);
+      }
+    }
+    return Array.from(names).sort((a, b) => b.length - a.length);
+  }
+
+  function trimCaptionChrome(text) {
+    let value = (text || '').replace(/\s+/g, ' ').trim();
+    const markers = [
+      'keyboard_arrow_up Audio settings',
+      'Audio settings mic_off',
+      'Audio settings videocam',
+      'Turn on microphone',
+      'Turn off microphone',
+      'Video settings',
+      'Share screen',
+      'Send a reaction',
+      'Turn off captions',
+      'Turn on captions',
+      'Raise hand',
+      'Leave call',
+      'Chat with everyone',
+      'Meeting tools',
+      'Camera not found',
+      'Make sure that your camera is plugged in',
+    ];
+    let end = value.length;
+    for (const marker of markers) {
+      const idx = value.indexOf(marker);
+      if (idx >= 0) end = Math.min(end, idx);
+    }
+    return value.slice(0, end).trim();
+  }
+
+  function collectSpeakerCandidates() {
+    const selectors = [
+      { selector: '[aria-label*="speaking" i]', attrs: ['aria-label', 'innerText'] },
+      { selector: '[aria-label*="is speaking" i]', attrs: ['aria-label', 'innerText'] },
+      { selector: '[data-participant-name]', attrs: ['data-participant-name', 'aria-label', 'innerText'] },
+      { selector: '[data-self-name]', attrs: ['data-self-name', 'aria-label', 'innerText'] },
+      { selector: '[aria-label]', attrs: ['aria-label'], diagnosticOnly: true },
+    ];
+    const candidates = [];
+    for (const spec of selectors) {
+      const nodes = Array.from(document.querySelectorAll(spec.selector)).slice(0, 80);
+      for (const node of nodes) {
+        for (const attr of spec.attrs) {
+          const raw = attr === 'innerText' ? node.innerText : node.getAttribute(attr);
+          const clean = cleanSpeakerName(raw);
+          candidates.push({
+            selector: spec.selector,
+            attr,
+            raw: (raw || '').replace(/\s+/g, ' ').trim().slice(0, 200),
+            clean,
+            diagnosticOnly: !!spec.diagnosticOnly,
+          });
+        }
+      }
+    }
+    return candidates;
+  }
+
+  function inferActiveSpeaker() {
+    const candidates = collectSpeakerCandidates();
+    for (const candidate of candidates) {
+      if (candidate.clean && !candidate.diagnosticOnly) {
+        window.__hermesMeetLastSpeaker = candidate.clean;
+        window.__hermesMeetLastSpeakerAt = Date.now();
+        return {
+          speaker: candidate.clean,
+          source: candidate.selector,
+          candidates,
+        };
+      }
+    }
+    if (
+      window.__hermesMeetLastSpeaker &&
+      (Date.now() - window.__hermesMeetLastSpeakerAt) < 8000
+    ) {
+      return {
+        speaker: window.__hermesMeetLastSpeaker,
+        source: 'lastSpeaker',
+        candidates,
+      };
+    }
+    return {
+      speaker: '',
+      source: 'unresolved',
+      candidates,
+    };
+  }
+
+  function scanDocumentFallback() {
+    const bodyText = document.body ? document.body.innerText || '' : '';
+    if (!bodyText) return;
+    const markers = [
+      'Open caption settings',
+      'Caption settings',
+      'Font colour settings',
+      'Font color settings',
+    ];
+    let start = -1;
+    for (const marker of markers) {
+      const idx = bodyText.lastIndexOf(marker);
+      if (idx >= 0) start = Math.max(start, idx + marker.length);
+    }
+    if (start < 0) return;
+    const tail = bodyText.slice(start).replace(/\s+/g, ' ').trim();
+    if (!tail || tail === window.__hermesMeetLastFallbackText) return;
+    window.__hermesMeetLastFallbackText = tail;
+
+    const names = inferParticipantNames();
+    if (!names.length) {
+      const text = trimCaptionChrome(tail);
+      if (text) pushEntry('', text);
+      return;
+    }
+    const matches = [];
+    for (const name of names) {
+      const re = new RegExp(`(?:^|\\s)(${escapeRegExp(name)})(?=\\s)`, 'g');
+      let match;
+      while ((match = re.exec(tail)) !== null) {
+        matches.push({
+          index: match.index + match[0].indexOf(match[1]),
+          end: match.index + match[0].indexOf(match[1]) + match[1].length,
+          speaker: name,
+        });
+      }
+    }
+    matches.sort((a, b) => a.index - b.index || b.end - a.end);
+    const deduped = [];
+    for (const match of matches) {
+      const prev = deduped[deduped.length - 1];
+      if (prev && prev.index === match.index) continue;
+      deduped.push(match);
+    }
+    for (let i = 0; i < deduped.length; i += 1) {
+      const current = deduped[i];
+      const next = deduped[i + 1];
+      const text = trimCaptionChrome(tail.slice(current.end, next ? next.index : undefined));
+      if (text) pushEntry(current.speaker, text);
+    }
+  }
+
   function pushEntry(speaker, text) {
     if (!text || !text.trim()) return;
+    const rowSpeaker = cleanSpeakerName(speaker);
+    const inferred = rowSpeaker
+      ? { speaker: rowSpeaker, source: 'captionRow', candidates: [] }
+      : inferActiveSpeaker();
     window.__hermesMeetQueue.push({
       ts: Date.now(),
-      speaker: (speaker || '').trim(),
+      speaker: inferred.speaker,
+      speakerSource: inferred.source,
+      speakerDebug: { candidates: inferred.candidates },
       text: text.trim(),
     });
   }
@@ -217,7 +498,7 @@ _CAPTION_OBSERVER_JS = r"""
     }
     // Fallback: treat the whole region's innerText as one anonymous line.
     const text = (root.innerText || '').split('\n').filter(Boolean).pop();
-    pushEntry('', text);
+    pushEntry(inferActiveSpeaker(), text);
   }
 
   function attach() {
@@ -234,6 +515,7 @@ _CAPTION_OBSERVER_JS = r"""
   if (!attach()) {
     const iv = setInterval(() => { if (attach()) clearInterval(iv); }, 1500);
   }
+  setInterval(() => scanDocumentFallback(), 1500);
 
   window.__hermesMeetDrain = () => {
     const out = window.__hermesMeetQueue.slice();
@@ -260,6 +542,197 @@ def _enable_captions_js() -> str:
       return true;
     })();
     """
+
+
+def _enable_captions(page, *, allow_shortcut: bool = True) -> bool:
+    """Best-effort caption toggle without clicking an already-on control."""
+    locators = (
+        lambda: page.get_by_role(
+            "button",
+            name=re.compile(r"turn on captions", re.IGNORECASE),
+        ).first,
+        lambda: page.locator('button[aria-label*="Turn on captions" i]').first,
+        lambda: page.locator('[role="button"][aria-label*="Turn on captions" i]').first,
+    )
+    for make_locator in locators:
+        try:
+            btn = make_locator()
+            if btn.count() and btn.is_visible():
+                btn.click(timeout=3_000)
+                return True
+        except Exception:
+            continue
+
+    if not allow_shortcut:
+        return False
+
+    try:
+        page.keyboard.press("c")
+        return True
+    except Exception:
+        pass
+
+    try:
+        page.evaluate(_enable_captions_js())
+        return True
+    except Exception:
+        return False
+
+
+def _disable_local_media(page) -> int:
+    """Turn off the bot's local mic/camera if Meet left either enabled."""
+    clicked = 0
+    controls = (
+        re.compile(r"turn off microphone", re.IGNORECASE),
+        re.compile(r"turn off camera", re.IGNORECASE),
+    )
+    for label in controls:
+        try:
+            btn = page.get_by_role("button", name=label).first
+            if btn.count() and btn.is_visible():
+                btn.click(timeout=3_000)
+                clicked += 1
+        except Exception:
+            continue
+    return clicked
+
+
+def _should_retry_caption_enable(
+    state: _BotState,
+    *,
+    now: float,
+    last_caption_enable_check: float,
+) -> bool:
+    if state.last_caption_at or (now - last_caption_enable_check) <= 3.0:
+        return False
+    return bool(state.in_call or state.join_attempted_at)
+
+
+def _retry_caption_enable(page, state: _BotState) -> bool:
+    """Retry enabling captions and update status only when an attempt succeeds.
+
+    Before admission we avoid keyboard shortcuts because ``c`` can toggle
+    captions off if Meet already has them enabled but has not exposed the
+    control yet. After admission, failing to use the shortcut leaves headless
+    runs stuck with no visible "Turn on captions" button and no transcript.
+    """
+    if not _enable_captions(page, allow_shortcut=state.in_call):
+        return False
+    state.set(captioning=True, captions_enabled_attempted=True)
+    return True
+
+
+def _should_probe_admission(
+    state: _BotState,
+    *,
+    now: float,
+    last_admission_check: float,
+) -> bool:
+    if (now - last_admission_check) <= 3.0:
+        return False
+    return bool((not state.in_call) or not state.last_caption_at)
+
+
+def _apply_admission_probe(
+    state: _BotState,
+    ui_probe: dict,
+    *,
+    now: float,
+    lobby_deadline: float,
+    call_error_strike_limit: int = 3,
+) -> tuple[bool, bool]:
+    """Apply a Meet UI probe to admission state.
+
+    Returns ``(admitted, terminal)``. ``terminal`` means the bot should exit.
+    """
+    if ui_probe.get("waitingLobby") and not state.lobby_waiting:
+        state.set(lobby_waiting=True)
+    if ui_probe.get("preJoin") and state.in_call and not state.last_caption_at:
+        state.set(
+            in_call=False,
+            joined_at=None,
+            phase="joining",
+        )
+    # Meet's "couldn't start the video call because of an error" banner is
+    # frequently transient — it flashes while the call is in fact healthy and
+    # clears on its own. Treating a single observation as fatal kills live
+    # sessions. Only exit when it persists across ``call_error_strike_limit``
+    # consecutive probes AND the bot was never admitted (a true can't-start).
+    # Once admitted, the call is live (participants visible); ignore the overlay.
+    if not ui_probe.get("callError") or state.ever_admitted:
+        state.call_error_strikes = 0
+    elif state.join_attempted_at and not state.last_caption_at:
+        state.call_error_strikes += 1
+        if state.call_error_strikes >= call_error_strike_limit:
+            state.set(
+                in_call=False,
+                joined_at=None,
+                error="meet call error before captions",
+                leave_reason="meet_error",
+                phase="exited",
+            )
+            return False, True
+    if ui_probe.get("landing") and state.join_attempted_at and not state.last_caption_at:
+        state.set(
+            in_call=False,
+            joined_at=None,
+            error="meet returned to landing before captions",
+            leave_reason="meet_landing",
+            phase="exited",
+        )
+        return False, True
+
+    admitted = bool(ui_probe.get("inCall"))
+    if admitted:
+        state.ever_admitted = True
+        state.set(
+            in_call=True,
+            lobby_waiting=False,
+            joined_at=state.joined_at or now,
+        )
+        return True, False
+    if now > lobby_deadline:
+        state.set(
+            error=(
+                "lobby timeout — host never admitted the bot "
+                f"within {int(lobby_deadline - state.join_attempted_at) if state.join_attempted_at else 0}s"
+            ),
+            leave_reason="lobby_timeout",
+            phase="exited",
+        )
+        return False, True
+    if bool(ui_probe.get("denied")):
+        state.set(
+            error="host denied admission",
+            leave_reason="denied",
+            phase="exited",
+        )
+        return False, True
+    return False, False
+
+
+def _compute_meet_phase(
+    state: _BotState,
+    *,
+    now: float,
+    stall_after: float,
+) -> tuple[str, Optional[str]]:
+    if state.exited:
+        return "exited", state.leave_reason or state.error
+    if state.transcript_lines > 0 or state.last_caption_at:
+        return "capturing", None
+    if state.in_call:
+        return "in_call", None
+    if state.join_attempted_at:
+        age = now - state.join_attempted_at
+        if age > stall_after:
+            return "stalled", f"no admission progress for {int(age)}s"
+        if state.lobby_waiting:
+            return "waiting_lobby", None
+        return "joining", None
+    if state.captioning:
+        return "joining", None
+    return "starting", None
 
 
 def _start_realtime_speaker(
@@ -444,6 +917,29 @@ def _mac_audio_device_index(device_name: str) -> str:
     return "0"
 
 
+def _apply_meet_proxy_args(chrome_args: list[str]) -> None:
+    """Append a Chromium proxy arg when the runtime explicitly configures one."""
+    proxy_server = os.environ.get("HERMES_MEET_PROXY_SERVER", "").strip()
+    if proxy_server:
+        chrome_args.append(f"--proxy-server={proxy_server}")
+
+
+def _build_browser_launch_config(*, realtime_enabled: bool) -> tuple[list[str], list[str]]:
+    """Return Chromium args and browser permissions for the selected Meet mode."""
+    chrome_args = [
+        "--use-fake-device-for-media-stream",
+        "--disable-blink-features=AutomationControlled",
+    ]
+    permissions: list[str] = []
+
+    if realtime_enabled:
+        chrome_args.insert(0, "--use-fake-ui-for-media-stream")
+        permissions.append("microphone")
+
+    _apply_meet_proxy_args(chrome_args)
+    return chrome_args, permissions
+
+
 def run_bot() -> int:  # noqa: C901 — orchestration, explicit branches
     url = os.environ.get("HERMES_MEET_URL", "").strip()
     out_dir_env = os.environ.get("HERMES_MEET_OUT_DIR", "").strip()
@@ -525,15 +1021,8 @@ def run_bot() -> int:  # noqa: C901 — orchestration, explicit branches
     # Chrome env: if realtime is live on Linux, point PULSE_SOURCE at the
     # virtual source so Chrome's fake mic reads the audio we generate.
     chrome_env = os.environ.copy()
-    chrome_args = [
-        "--use-fake-ui-for-media-stream",
-        "--disable-blink-features=AutomationControlled",
-    ]
-    if not rt["enabled"]:
-        # v1-style fake device (silence) — we don't care about mic content
-        # when we're not speaking.
-        chrome_args.insert(1, "--use-fake-device-for-media-stream")
-    elif rt["bridge_info"] and rt["bridge_info"].get("platform") == "linux":
+    chrome_args, permissions = _build_browser_launch_config(realtime_enabled=rt["enabled"])
+    if rt["enabled"] and rt["bridge_info"] and rt["bridge_info"].get("platform") == "linux":
         chrome_env["PULSE_SOURCE"] = rt["bridge_info"].get("device_name", "")
 
     try:
@@ -552,10 +1041,11 @@ def run_bot() -> int:  # noqa: C901 — orchestration, explicit branches
                     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
                 ),
-                "permissions": ["microphone", "camera"],
             }
             if auth_state and Path(auth_state).is_file():
                 context_args["storage_state"] = auth_state
+            if permissions:
+                context_args["permissions"] = permissions
             context = browser.new_context(**context_args)
             page = context.new_page()
 
@@ -567,15 +1057,12 @@ def run_bot() -> int:  # noqa: C901 — orchestration, explicit branches
 
             # Guest-mode: Meet shows a name field before "Ask to join". When
             # we're authed, we instead see "Join now".
+            _disable_local_media(page)
             _try_guest_name(page, guest_name)
-            _click_join(page, state)
+            join_clicked = _click_join(page, state)
 
             # Install caption observer and attempt to enable captions.
-            try:
-                page.evaluate(_enable_captions_js())
-                state.set(captions_enabled_attempted=True)
-            except Exception:
-                pass
+            _retry_caption_enable(page, state)
             try:
                 page.evaluate(_CAPTION_OBSERVER_JS)
             except Exception as e:
@@ -584,7 +1071,8 @@ def run_bot() -> int:  # noqa: C901 — orchestration, explicit branches
             # Note: in_call=False until admission is confirmed (we detect
             # either the Leave button or the caption region, signalling we
             # made it past the lobby).
-            state.set(captioning=True, join_attempted_at=time.time())
+            if join_clicked:
+                state.set(join_attempted_at=time.time())
 
             # v2 realtime: start the speaker thread reading from the
             # plugin-side say queue. The thread reads JSONL lines written by
@@ -618,38 +1106,46 @@ def run_bot() -> int:  # noqa: C901 — orchestration, explicit branches
             lobby_deadline = time.time() + float(
                 os.environ.get("HERMES_MEET_LOBBY_TIMEOUT", "300")
             )
+            stall_after = float(os.environ.get("HERMES_MEET_STALL_AFTER", "90"))
+            call_error_strike_limit = CALL_ERROR_STRIKE_LIMIT
             last_admission_check = 0.0
+            last_caption_enable_check = 0.0
+            last_media_disable_check = 0.0
+            last_heartbeat_check = 0.0
             while not stop_flag["stop"]:
                 now = time.time()
+                ui_probe: dict = {}
                 if deadline and now > deadline:
-                    state.set(leave_reason="duration_expired")
+                    state.set(leave_reason="duration_expired", phase="exited")
                     break
 
-                # Admission detection every ~3s until admitted.
-                if not state.in_call and (now - last_admission_check) > 3.0:
+                # Admission detection every ~3s until captions prove capture.
+                if _should_probe_admission(
+                    state,
+                    now=now,
+                    last_admission_check=last_admission_check,
+                ):
                     last_admission_check = now
-                    admitted = _detect_admission(page)
-                    if admitted:
-                        state.set(
-                            in_call=True,
-                            lobby_waiting=False,
-                            joined_at=now,
-                        )
-                    elif now > lobby_deadline:
-                        state.set(
-                            error=(
-                                "lobby timeout — host never admitted the bot "
-                                f"within {int(lobby_deadline - state.join_attempted_at) if state.join_attempted_at else 0}s"
-                            ),
-                            leave_reason="lobby_timeout",
-                        )
+                    if not state.join_attempted_at and _click_join(page, state):
+                        state.set(join_attempted_at=now)
+                    ui_probe = _probe_meet_ui(page)
+                    _, terminal = _apply_admission_probe(
+                        state,
+                        ui_probe,
+                        now=now,
+                        lobby_deadline=lobby_deadline,
+                        call_error_strike_limit=call_error_strike_limit,
+                    )
+                    if terminal:
                         break
-                    elif _detect_denied(page):
-                        state.set(
-                            error="host denied admission",
-                            leave_reason="denied",
-                        )
-                        break
+
+                if state.in_call and (now - last_media_disable_check) > 3.0:
+                    last_media_disable_check = now
+                    _disable_local_media(page)
+
+                if _should_retry_caption_enable(state, now=now, last_caption_enable_check=last_caption_enable_check):
+                    last_caption_enable_check = now
+                    _retry_caption_enable(page, state)
 
                 try:
                     queued = page.evaluate("window.__hermesMeetDrain && window.__hermesMeetDrain()")
@@ -659,7 +1155,14 @@ def run_bot() -> int:  # noqa: C901 — orchestration, explicit branches
                                 continue
                             speaker = str(entry.get("speaker", ""))
                             text = str(entry.get("text", ""))
-                            state.record_caption(speaker=speaker, text=text)
+                            speaker_source = str(entry.get("speakerSource", ""))
+                            speaker_debug = entry.get("speakerDebug")
+                            state.record_caption(
+                                speaker=speaker,
+                                text=text,
+                                speaker_source=speaker_source,
+                                speaker_debug=speaker_debug if isinstance(speaker_debug, dict) else None,
+                            )
                             # Barge-in: if the bot is currently generating
                             # audio AND a real human just spoke, cancel the
                             # in-flight response so we don't talk over them.
@@ -684,6 +1187,24 @@ def run_bot() -> int:  # noqa: C901 — orchestration, explicit branches
                     state.set(
                         audio_bytes_out=getattr(rt["session"], "audio_bytes_out", 0),
                         last_audio_out_at=getattr(rt["session"], "last_audio_out_at", None),
+                    )
+
+                if (now - last_heartbeat_check) > 5.0:
+                    last_heartbeat_check = now
+                    phase, stalled_reason = _compute_meet_phase(
+                        state,
+                        now=now,
+                        stall_after=stall_after,
+                    )
+                    try:
+                        current_url = page.url
+                    except Exception:
+                        current_url = None
+                    state.heartbeat(
+                        phase=phase,
+                        stalled_reason=stalled_reason,
+                        last_ui_text=ui_probe.get("text") if ui_probe else None,
+                        last_url=ui_probe.get("url") if ui_probe else current_url,
                     )
 
                 time.sleep(1.0)
@@ -726,11 +1247,11 @@ def run_bot() -> int:  # noqa: C901 — orchestration, explicit branches
                     rt["bridge"].teardown()
                 except Exception:
                     pass
-            state.set(in_call=False, captioning=False, exited=True)
+            state.set(in_call=False, captioning=False, exited=True, phase="exited")
             return 0
 
     except Exception as e:
-        state.set(error=f"unhandled: {e}", exited=True)
+        state.set(error=f"unhandled: {e}", exited=True, phase="exited")
         return 1
 
 
@@ -745,58 +1266,170 @@ def _try_guest_name(page, guest_name: str) -> None:
         pass
 
 
-def _detect_admission(page) -> bool:
-    """True if we're clearly past the lobby and in the call itself.
+def _classify_meet_ui(
+    text: str,
+    *,
+    leave: bool = False,
+    caption_region: bool = False,
+    in_call_control: bool = False,
+    in_call_text: bool = False,
+    waiting_lobby: bool = False,
+    denied: bool = False,
+    pre_join: bool = False,
+    url: str = "",
+) -> dict:
+    """Classify a Meet page snapshot into admission-related states."""
+    text = text or ""
+    call_error = bool(
+        re.search(r"couldn['’]?t start the video call because of an error", text, re.IGNORECASE)
+        or re.search(r"could not start the video call because of an error", text, re.IGNORECASE)
+    )
+    landing = bool(
+        re.search(r"/landing(?:[?#]|$)", url, re.IGNORECASE)
+        or (
+            re.search(r"secure video conferencing for everyone", text, re.IGNORECASE)
+            and re.search(r"\bnew meeting\b", text, re.IGNORECASE)
+            and re.search(r"\bjoin\b", text, re.IGNORECASE)
+        )
+    )
+    denied = bool(
+        denied
+        or re.search(r"You can't join this video call", text, re.IGNORECASE)
+        or re.search(r"You were removed from the meeting", text, re.IGNORECASE)
+        or re.search(r"No one responded to your request to join", text, re.IGNORECASE)
+        or re.search(
+            r"No one can join a meeting unless invited or admitted by the host",
+            text,
+            re.IGNORECASE,
+        )
+    )
+    waiting_lobby = bool(
+        waiting_lobby
+        or re.search(r"asking to be let in", text, re.IGNORECASE)
+        or re.search(r"waiting for.*let you in", text, re.IGNORECASE)
+        or re.search(r"you'll join.*when someone lets you in", text, re.IGNORECASE)
+        or re.search(r"ask to join", text, re.IGNORECASE)
+    )
+    pre_join = bool(
+        pre_join
+        or re.search(r"getting ready", text, re.IGNORECASE)
+        or re.search(r"you'll be able to join in just a moment", text, re.IGNORECASE)
+        or re.search(r"\bready to join\?", text, re.IGNORECASE)
+        or re.search(r"continue without microphone and camera", text, re.IGNORECASE)
+        or re.search(r"do you want people to see and hear you", text, re.IGNORECASE)
+    )
+    in_call = bool(leave or caption_region or in_call_control or in_call_text)
+    in_call = in_call and not (waiting_lobby or denied or pre_join or call_error or landing)
+    return {
+        "inCall": in_call,
+        "waitingLobby": waiting_lobby,
+        "denied": denied,
+        "preJoin": pre_join,
+        "callError": call_error,
+        "landing": landing,
+        "text": text[:1000],
+        "url": url,
+    }
 
-    Uses a JS-side probe because Meet's DOM structure varies by client
-    version. We check several high-signal indicators and declare admission
-    on the first hit:
 
-      1. Leave-call button is present (``aria-label`` contains "eave call").
-      2. Caption region has appeared (we installed the observer and it attached).
-      3. The participant list container is visible.
-
-    Conservative by default — returns False on any error.
-    """
+def _probe_meet_ui(page) -> dict:
+    """Return a best-effort snapshot of the current Meet UI."""
     probe = r"""
     (() => {
-      const leave = document.querySelector('button[aria-label*="eave call" i]');
-      if (leave) return true;
+      const text = document.body ? document.body.innerText || '' : '';
+      const url = location.href;
+      const has = (selector) => !!document.querySelector(selector);
+      const leave = has(
+        'button[aria-label*="eave call" i], ' +
+        'button[aria-label*="leave meeting" i], ' +
+        '[role="button"][aria-label*="eave call" i]'
+      );
+      const inCallControl = has(
+        '[aria-label*="meeting details" i], ' +
+        '[aria-label*="show everyone" i], ' +
+        '[aria-label*="people" i], ' +
+        '[aria-label*="chat with everyone" i], ' +
+        '[aria-label*="present now" i]'
+      );
+      let captionRegion = false;
       if (window.__hermesMeetInstalled) {
-        const caps = document.querySelector(
+        captionRegion = has(
           '[role="region"][aria-label*="aption" i], ' +
           'div[jsname="YSxPC"], div[jsname="tgaKEf"]'
         );
-        if (caps) return true;
       }
-      const parts = document.querySelector('[aria-label*="articipants" i]');
-      if (parts) return true;
-      return false;
+      const denied = (
+        /You can't join this video call/i.test(text) ||
+        /You were removed from the meeting/i.test(text) ||
+        /No one responded to your request to join/i.test(text) ||
+        /No one can join a meeting unless invited or admitted by the host/i.test(text)
+      );
+      const waitingLobby = (
+        /asking to be let in/i.test(text) ||
+        /waiting for.*let you in/i.test(text) ||
+        /you'll join.*when someone lets you in/i.test(text) ||
+        /ask to join/i.test(text)
+      );
+      const preJoin = (
+        /getting ready/i.test(text) ||
+        /you'll be able to join in just a moment/i.test(text) ||
+        /\bready to join\?/i.test(text) ||
+        /continue without microphone and camera/i.test(text) ||
+        /do you want people to see and hear you/i.test(text)
+      );
+      const inCallText = (
+        /you're the only one here/i.test(text) ||
+        /you are the only one here/i.test(text) ||
+        /meeting details/i.test(text) ||
+        /chat with everyone/i.test(text)
+      );
+      return {
+        leave,
+        captionRegion,
+        inCallControl,
+        inCallText,
+        waitingLobby,
+        denied,
+        preJoin,
+        text: text.slice(0, 1000),
+        url,
+      };
     })();
     """
     try:
-        return bool(page.evaluate(probe))
-    except Exception:
-        return False
+        result = page.evaluate(probe)
+        if isinstance(result, dict):
+            has_raw_signals = any(
+                key in result
+                for key in ("leave", "captionRegion", "inCallControl", "inCallText")
+            )
+            return _classify_meet_ui(
+                str(result.get("text", "")),
+                leave=bool(result.get("leave")),
+                caption_region=bool(result.get("captionRegion")),
+                in_call_control=bool(
+                    result.get("inCallControl")
+                    or (result.get("inCall") and not has_raw_signals)
+                ),
+                in_call_text=bool(result.get("inCallText")),
+                waiting_lobby=bool(result.get("waitingLobby")),
+                denied=bool(result.get("denied")),
+                pre_join=bool(result.get("preJoin")),
+                url=str(result.get("url", "")),
+            )
+        return {"inCall": bool(result), "waitingLobby": False, "denied": False}
+    except Exception as e:
+        return {"inCall": False, "waitingLobby": False, "denied": False, "error": str(e)}
+
+
+def _detect_admission(page) -> bool:
+    """True if we're clearly past the lobby and in the call itself."""
+    return bool(_probe_meet_ui(page).get("inCall"))
 
 
 def _detect_denied(page) -> bool:
     """True when Meet is showing a 'you were denied' / 'no one admitted' page."""
-    probe = r"""
-    (() => {
-      const text = document.body ? document.body.innerText || '' : '';
-      // English only — matches what shows up when the host denies or
-      // removes a guest.
-      if (/You can't join this video call/i.test(text)) return true;
-      if (/You were removed from the meeting/i.test(text)) return true;
-      if (/No one responded to your request to join/i.test(text)) return true;
-      return false;
-    })();
-    """
-    try:
-        return bool(page.evaluate(probe))
-    except Exception:
-        return False
+    return bool(_probe_meet_ui(page).get("denied"))
 
 
 def _looks_like_human_speaker(speaker: str, bot_guest_name: str) -> bool:
@@ -819,12 +1452,24 @@ def _looks_like_human_speaker(speaker: str, bot_guest_name: str) -> bool:
     return True
 
 
-def _click_join(page, state: _BotState) -> None:
+def _click_join(page, state: _BotState) -> bool:
     """Click 'Join now' or 'Ask to join' if either button is visible.
 
     Flags ``lobby_waiting`` when we hit the "waiting for host to admit you"
     state so the agent can surface that in status.
     """
+    try:
+        continue_btn = page.get_by_role(
+            "button",
+            name="Continue without microphone and camera",
+            exact=False,
+        ).first
+        if continue_btn.count() and continue_btn.is_visible():
+            continue_btn.click(timeout=3_000)
+            page.wait_for_timeout(500)
+    except Exception:
+        pass
+
     for label in ("Join now", "Ask to join"):
         try:
             btn = page.get_by_role("button", name=label, exact=False).first
@@ -832,9 +1477,10 @@ def _click_join(page, state: _BotState) -> None:
                 btn.click(timeout=3_000)
                 if label == "Ask to join":
                     state.set(lobby_waiting=True)
-                break
+                return True
         except Exception:
             continue
+    return False
 
 
 def _parse_duration(raw: str) -> Optional[float]:

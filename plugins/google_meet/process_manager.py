@@ -33,7 +33,7 @@ from hermes_constants import get_hermes_home
 # .active.json holds:
 #   {"pid": 12345, "meeting_id": "abc-defg-hij", "out_dir": "...",
 #    "url": "https://meet.google.com/...", "started_at": 1714159200.0,
-#    "session_id": "optional"}
+#    "duration": "30m", "session_id": "optional"}
 
 
 def _root() -> Path:
@@ -75,6 +75,29 @@ def _pid_alive(pid: int) -> bool:
     # Use the cross-platform existence check.
     from gateway.status import _pid_exists
     return _pid_exists(pid)
+
+
+def _record_stop_reason(active: Dict[str, Any], reason: str) -> None:
+    out_dir = active.get("out_dir")
+    if not out_dir:
+        return
+    status_path = Path(out_dir) / "status.json"
+    status: Dict[str, Any] = {}
+    if status_path.is_file():
+        try:
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+        except Exception:
+            status = {}
+    status.update({
+        "meetingId": active.get("meeting_id"),
+        "url": active.get("url"),
+        "exited": True,
+        "leaveReason": (reason or "requested").strip() or "requested",
+    })
+    status_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = status_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(status, indent=2), encoding="utf-8")
+    tmp.replace(status_path)
 
 
 # ---------------------------------------------------------------------------
@@ -179,6 +202,7 @@ def start(
         "out_dir": str(out),
         "url": url,
         "started_at": time.time(),
+        "duration": duration,
         "session_id": session_id,
         "log_path": str(log_path),
         "mode": mode,
@@ -211,6 +235,7 @@ def status() -> Dict[str, Any]:
         "meetingId": active.get("meeting_id"),
         "url": active.get("url"),
         "startedAt": active.get("started_at"),
+        "duration": active.get("duration"),
         "outDir": active.get("out_dir"),
         **bot_status,
     }
@@ -314,6 +339,7 @@ def stop(*, reason: str = "requested") -> Dict[str, Any]:
             except ProcessLookupError:
                 pass
 
+    _record_stop_reason(active, reason)
     _clear_active()
     return {
         "ok": True,
