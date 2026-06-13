@@ -22,6 +22,8 @@ from agent.prompt_builder import DEFAULT_AGENT_IDENTITY
 
 logger = logging.getLogger(__name__)
 
+_CODEX_NATIVE_TOOL_TYPES = {"web_search", "web_search_preview"}
+
 
 def _classify_responses_issuer(
     *,
@@ -766,6 +768,31 @@ def _preflight_codex_input_items(raw_items: Any) -> List[Dict[str, Any]]:
     return normalized
 
 
+def _normalize_codex_native_tool(tool: Dict[str, Any]) -> Dict[str, Any]:
+    tool_type = tool.get("type")
+    if tool_type not in _CODEX_NATIVE_TOOL_TYPES:
+        raise ValueError(f"Unsupported Codex native tool type {tool_type!r}.")
+
+    native_tool: Dict[str, Any] = {"type": tool_type}
+
+    if isinstance(tool.get("external_web_access"), bool):
+        native_tool["external_web_access"] = tool["external_web_access"]
+
+    search_context_size = tool.get("search_context_size")
+    if isinstance(search_context_size, str) and search_context_size.strip():
+        native_tool["search_context_size"] = search_context_size.strip()
+
+    user_location = tool.get("user_location")
+    if isinstance(user_location, dict):
+        native_tool["user_location"] = user_location
+
+    filters = tool.get("filters")
+    if isinstance(filters, dict):
+        native_tool["filters"] = filters
+
+    return native_tool
+
+
 def _preflight_codex_api_kwargs(
     api_kwargs: Any,
     *,
@@ -802,8 +829,13 @@ def _preflight_codex_api_kwargs(
         for idx, tool in enumerate(tools):
             if not isinstance(tool, dict):
                 raise ValueError(f"Codex Responses tools[{idx}] must be an object.")
-            if tool.get("type") != "function":
-                raise ValueError(f"Codex Responses tools[{idx}] has unsupported type {tool.get('type')!r}.")
+            tool_type = tool.get("type")
+            if tool_type in _CODEX_NATIVE_TOOL_TYPES:
+                normalized_tools.append(_normalize_codex_native_tool(tool))
+                continue
+
+            if tool_type != "function":
+                raise ValueError(f"Codex Responses tools[{idx}] has unsupported type {tool_type!r}.")
 
             name = tool.get("name")
             parameters = tool.get("parameters")
