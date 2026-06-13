@@ -208,6 +208,8 @@ def _is_legacy_gateway_run_request(argv: Sequence[str]) -> bool:
     args = list(argv)
     if args and Path(args[0]).name == "init":
         args = args[1:]
+    if args and args[0].endswith("entrypoint-dispatch.sh"):
+        args = args[1:]
     if args and args[0].endswith("main-wrapper.sh"):
         args = args[1:]
     if args and Path(args[0]).name == "hermes":
