@@ -176,6 +176,12 @@ _LONG_HANDLERS = frozenset(
     {
         "browser.manage",
         "cli.exec",
+        # model.options is network-bound (pricing fetch + Nous tier check via
+        # build_models_payload, ~seconds). The native TUI prefetches it right
+        # after session.create; on the main thread that stalls every fast-path
+        # RPC — notably complete.slash, so the first `/` dropdown after launch
+        # took seconds to paint.
+        "model.options",
         "plugins.manage",
         "session.branch",
         "session.compress",
@@ -1346,7 +1352,11 @@ def _enable_gateway_prompts() -> None:
 # ── Blocking prompt factory ──────────────────────────────────────────
 
 
-def _block(event: str, sid: str, payload: dict, timeout: int = 300) -> str:
+def _block(event: str, sid: str, payload: dict, timeout: int | None = None) -> str:
+    # Blocking prompts wait for the human; interrupt/shutdown (via
+    # _clear_pending) are the only releases — v6 north-star #5.  A
+    # timeout would orphan the TUI prompt and silently feed the agent
+    # an empty answer, so callers default to waiting forever.
     rid = uuid.uuid4().hex[:8]
     ev = threading.Event()
     with _prompt_lock:
@@ -2269,23 +2279,20 @@ def _get_usage(agent) -> dict:
             usage["context_max"] = ctx_max
             usage["context_percent"] = max(0, min(100, round(ctx_used / ctx_max * 100)))
         usage["compressions"] = getattr(comp, "compression_count", 0) or 0
+    # Cost (chrome status bar): Nous portal header delta ONLY (F3, glitch
+    # 2026-06-13). The OpenRouter usage.cost accumulator is deliberately NOT
+    # used here — per-model cache/input/output pricing is unreliable across the
+    # model long tail, so the bar shows cost ONLY on a Nous-portal session and
+    # hides it everywhere else. `cost_usd` is ABSENT (not $0.00) when no header
+    # was seen, and the TUI hides its cost segment. (The /usage accounting page
+    # still uses real_session_cost_usd — both provider-reported sources.)
     try:
-        from agent.usage_pricing import CanonicalUsage, estimate_usage_cost
+        from agent.usage_pricing import nous_header_cost_usd
 
-        cost = estimate_usage_cost(
-            usage["model"],
-            CanonicalUsage(
-                input_tokens=usage["input"],
-                output_tokens=usage["output"],
-                cache_read_tokens=usage["cache_read"],
-                cache_write_tokens=usage["cache_write"],
-            ),
-            provider=getattr(agent, "provider", None),
-            base_url=getattr(agent, "base_url", None),
-        )
-        usage["cost_status"] = cost.status
-        if cost.amount_usd is not None:
-            usage["cost_usd"] = float(cost.amount_usd)
+        real_cost = nous_header_cost_usd(agent)
+        if real_cost is not None:
+            usage["cost_usd"] = real_cost
+            usage["cost_status"] = "actual"
     except Exception:
         pass
     # Dev-only live credits-spent readout (L0 usage-aware-credits). Gated on
@@ -2298,6 +2305,112 @@ def _get_usage(agent) -> dict:
         except Exception:
             pass
     return usage
+
+
+def _compact_usage_text(session: dict) -> str:
+    """Compact /usage page: current session per-model rows + a tight recent
+    summary + a one-line Nous credits gauge.
+
+    Costs are provider-REPORTED only. When a provider reports nothing the
+    cost is simply omitted (never rendered as $0.00). The detailed legacy
+    page stays reachable via `/usage full` (slash-worker → CLI path).
+    """
+    from agent.usage_pricing import format_token_count_compact as _fmt
+
+    agent = session.get("agent")
+    lines: list[str] = []
+
+    calls = (getattr(agent, "session_api_calls", 0) or 0) if agent is not None else 0
+    if agent is not None and calls > 0:
+        u = _get_usage(agent)
+        header = f"Session — {u['model']}"
+        provider = getattr(agent, "provider", None)
+        if provider:
+            header += f" ({provider})"
+        lines.append(header)
+
+        per_model = getattr(agent, "session_model_usage", None) or {}
+        rows = list(per_model.items()) or [(
+            u["model"],
+            {
+                "calls": u["calls"], "input": u["input"], "output": u["output"],
+                "cache_read": u["cache_read"], "cache_write": u["cache_write"],
+                "cost_usd": None,
+            },
+        )]
+        name_w = max(len(name or "?") for name, _ in rows)
+        for name, row in rows:
+            cells = [
+                f"{(name or '?'):<{name_w}}",
+                f"reqs {row.get('calls', 0)}",
+                f"in {_fmt(int(row.get('input', 0) or 0))}",
+                f"out {_fmt(int(row.get('output', 0) or 0))}",
+            ]
+            cache_read = int(row.get("cache_read", 0) or 0)
+            if cache_read:
+                cells.append(f"cache {_fmt(cache_read)}")
+            cost = row.get("cost_usd")
+            if cost is not None:
+                cells.append(f"${cost:.4f}")
+            lines.append("  " + " · ".join(cells))
+
+        ctx_pct = u.get("context_percent")
+        tail = [f"total {_fmt(int(u['total'] or 0))} tokens", f"{u['calls']} calls"]
+        if ctx_pct is not None:
+            tail.append(f"context {ctx_pct}%")
+        if u.get("compressions"):
+            tail.append(f"compressions {u['compressions']}")
+        lines.append("  " + " · ".join(tail))
+
+        # The /usage page reports the FULL provider-reported cost (OpenRouter
+        # usage.cost accumulator AND/OR the Nous header delta) — NOT the chrome's
+        # Nous-header-only figure (F3 narrowed `_get_usage["cost_usd"]` to the
+        # status bar). Read it straight from real_session_cost_usd here so the
+        # accounting page keeps both sources.
+        try:
+            from agent.usage_pricing import real_session_cost_usd
+
+            cost_usd = real_session_cost_usd(agent)
+        except Exception:
+            cost_usd = None
+        if cost_usd is not None:
+            lines.append(f"  session cost: ${cost_usd:.4f} (provider-reported)")
+        else:
+            lines.append("  session cost: not reported by provider")
+    else:
+        lines.append("Session — no API calls yet")
+
+    # Tight recent summary from the session DB (real costs only).
+    try:
+        db = _get_db()
+        totals = db.usage_totals(days=30) if db is not None else None
+    except Exception:
+        totals = None
+    if totals and totals.get("sessions"):
+        from agent.usage_pricing import format_token_count_compact as _fmt30
+
+        parts = [
+            f"{totals['sessions']} sessions",
+            f"in {_fmt30(totals['input_tokens'])}",
+            f"out {_fmt30(totals['output_tokens'])}",
+        ]
+        reported = totals.get("reported_cost_usd")
+        if reported is not None:
+            parts.append(f"reported cost ${float(reported):.2f}")
+        lines.append("Last 30d: " + " · ".join(parts))
+
+    # Nous credits one-liner (account-level; independent of the live agent).
+    try:
+        from agent.account_usage import nous_credits_compact_line
+
+        credits_line = nous_credits_compact_line()
+    except Exception:
+        credits_line = None
+    if credits_line:
+        lines.append(credits_line)
+
+    lines.append("(/usage full — detailed page)")
+    return "\n".join(lines)
 
 
 def _probe_credentials(agent) -> str:
@@ -2398,6 +2511,17 @@ def _session_info(agent, session: dict | None = None) -> dict:
         yolo = bool(_YOLO_MODE_FROZEN) or session_yolo or _get_approval_mode() == "off"
     except Exception:
         yolo = False
+    # Session title (DB row, falling back to a not-yet-applied pending_title).
+    # Drives client window-title chrome (OSC 0/2 in the native TUI); "" until
+    # the first exchange titles the session.
+    title = ""
+    if session is not None:
+        try:
+            title = _session_live_title(
+                session, str(session.get("session_key") or "")
+            )
+        except Exception:
+            title = ""
     info: dict = {
         "model": getattr(agent, "model", ""),
         "provider": getattr(agent, "provider", ""),
@@ -2410,6 +2534,7 @@ def _session_info(agent, session: dict | None = None) -> dict:
         "cwd": cwd,
         "branch": _git_branch_for_cwd(cwd),
         "personality": str(personality or ""),
+        "title": title,
         "running": bool((session or {}).get("running")),
         "desktop_contract": DESKTOP_BACKEND_CONTRACT,
         "version": "",
@@ -2522,6 +2647,53 @@ def _cap_tui_verbose_text(text: str) -> str:
     return f"{label}{tail}"
 
 
+# The FULL raw unified diff shipped on file-edit tool.complete (`diff_unified`,
+# for clients with a native diff renderer — ui-opentui). Unlike the verbose
+# trail above this is rendered COLLAPSED by default and only on edit tools, so
+# it gets a far larger budget; 512KB is still a hard ceiling so a runaway
+# multi-megabyte edit can't flood the pipe.
+_DIFF_UNIFIED_MAX_BYTES = 512 * 1024
+
+
+def _cap_diff_unified(diff: str, max_bytes: int = _DIFF_UNIFIED_MAX_BYTES) -> str:
+    raw = diff.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return diff
+    head = raw[:max_bytes].decode("utf-8", errors="ignore")
+    # Truncate at a line boundary so the surviving diff stays parseable, then
+    # append an honest marker line (never send more than the cap + marker).
+    cut = head.rfind("\n")
+    if cut > 0:
+        head = head[:cut]
+    omitted = len(raw) - len(head.encode("utf-8"))
+    return f"{head}\n# … diff truncated ({omitted} more bytes)"
+
+
+def _result_sans_diff_echo(result: str) -> str:
+    """The file-edit result JSON minus its `diff` echo.
+
+    Used for verbose `result_text` when the FULL diff already ships as
+    `diff_unified`: a multi-KB diff echo inside the result JSON gets
+    tail-capped by `_cap_tui_verbose_text` into an unparseable JSON-looking
+    fragment that a client can neither render nor reliably suppress. The
+    native renderer shows the real diff, so result_text should carry only the
+    non-diff signal (success/files_modified/warnings/lsp_diagnostics).
+    Returns `result` unchanged when it isn't a JSON object with a `diff` key.
+    """
+    try:
+        data = json.loads(result)
+    except Exception:
+        return result
+    if not isinstance(data, dict) or "diff" not in data:
+        return result
+    try:
+        return json.dumps(
+            {k: v for k, v in data.items() if k != "diff"}, ensure_ascii=False
+        )
+    except Exception:
+        return result
+
+
 def _redact_tui_verbose_text(text: str) -> str:
     try:
         from agent.redact import redact_sensitive_text
@@ -2625,8 +2797,37 @@ def _on_tool_start(sid: str, tool_call_id: str, name: str, args: dict):
         _emit("tool.start", sid, payload)
 
 
+def _tool_error_from_result(result: str) -> str | None:
+    """Derive a tool-failure message from the repo's result convention.
+
+    Canon (same as ``agent.display._result_succeeded``): a JSON-object result
+    with a truthy string ``error`` key — or an explicit ``success: false`` —
+    means the tool failed.  Returned flattened + capped for a one-line header.
+    Conservative on purpose: non-JSON / non-dict results are NEVER failures
+    (plain-text output is normal success output).
+    """
+    try:
+        data = json.loads(result)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    err = data.get("error")
+    if isinstance(err, str) and err.strip():
+        return " ".join(err.split())[:300]
+    if data.get("success") is False:
+        return "tool reported failure"
+    return None
+
+
 def _on_tool_complete(sid: str, tool_call_id: str, name: str, args: dict, result: str):
     payload = {"tool_id": tool_call_id, "name": name, "args": args}
+    # Failure surfaced explicitly so clients don't have to sniff the result
+    # convention themselves (the TUI's ✗ state and Ink's trail ✗ both key off
+    # payload["error"], which was previously never set on this path).
+    _tool_err = _tool_error_from_result(result)
+    if _tool_err:
+        payload["error"] = _tool_err
     session = _sessions.get(sid)
     snapshot = None
     started_at = None
@@ -2643,10 +2844,6 @@ def _on_tool_complete(sid: str, tool_call_id: str, name: str, args: dict, result
     summary = _tool_summary(name, result, duration_s)
     if summary:
         payload["summary"] = summary
-    if _session_verbose(sid):
-        result_text = _tool_result_text(result)
-        if result_text:
-            payload["result_text"] = result_text
     if name == "todo":
         try:
             data = json.loads(result)
@@ -2668,7 +2865,32 @@ def _on_tool_complete(sid: str, tool_call_id: str, name: str, args: dict, result
             payload["inline_diff"] = "\n".join(rendered)
     except Exception:
         pass
-    if _tool_progress_enabled(sid) or payload.get("inline_diff"):
+    # Alongside the pretty-rendered/capped `inline_diff` (Ink consumes that), ship
+    # the RAW unified diff for clients with a native diff renderer (ui-opentui's
+    # file-tool view). Capped at _DIFF_UNIFIED_MAX_BYTES with an honest marker.
+    try:
+        from agent.display import extract_edit_diff
+
+        diff_unified = extract_edit_diff(
+            name,
+            result,
+            function_args=args,
+            snapshot=snapshot,
+        )
+        if diff_unified:
+            payload["diff_unified"] = _cap_diff_unified(diff_unified)
+    except Exception:
+        pass
+    if _session_verbose(sid):
+        # Computed AFTER diff_unified: when the full diff ships natively, the
+        # result_text drops the in-JSON diff echo (it would tail-cap into
+        # unparseable JSON-looking noise under the client's rendered diff).
+        result_text = _tool_result_text(
+            _result_sans_diff_echo(result) if payload.get("diff_unified") else result
+        )
+        if result_text:
+            payload["result_text"] = result_text
+    if _tool_progress_enabled(sid) or payload.get("inline_diff") or payload.get("diff_unified"):
         _emit("tool.complete", sid, payload)
 
 
@@ -2898,7 +3120,7 @@ def _wire_callbacks(sid: str):
     from tools.terminal_tool import set_sudo_password_callback
     from tools.skills_tool import set_secret_capture_callback
 
-    set_sudo_password_callback(lambda: _block("sudo.request", sid, {}, timeout=120))
+    set_sudo_password_callback(lambda: _block("sudo.request", sid, {}))
 
     def secret_cb(env_var, prompt, metadata=None):
         pl = {"prompt": prompt, "env_var": env_var}
@@ -3676,7 +3898,13 @@ def _coerce_message_text(content: Any) -> str:
     return str(content)
 
 
-def _history_to_messages(history: list[dict]) -> list[dict]:
+def _history_to_messages(history: list[dict], include_tool_output: bool = False) -> list[dict]:
+    # ``include_tool_output`` (opt-in; only the native/opentui engine passes it via
+    # session.resume) folds each tool's redacted+capped result + args into its row so
+    # a resumed transcript renders collapsible tool blocks identical to a live turn.
+    # OFF by default so the Ink path is byte-for-byte unchanged (its render tree showed
+    # the verbose trail expanded and OOM'd on big output — #34095; the native engine
+    # renders tools collapsed, so shipping the same capped tail is safe there).
     messages = []
     tool_call_args = {}
 
@@ -3704,9 +3932,13 @@ def _history_to_messages(history: list[dict]) -> list[dict]:
             tc_info = tool_call_args.get(tc_id) if tc_id else None
             name = (tc_info[0] if tc_info else None) or m.get("tool_name") or "tool"
             args = (tc_info[1] if tc_info else None) or {}
-            messages.append(
-                {"role": "tool", "name": name, "context": _tool_ctx(name, args)}
-            )
+            tool_msg = {"role": "tool", "name": name, "context": _tool_ctx(name, args)}
+            if include_tool_output:
+                if args:
+                    tool_msg["args"] = args
+                if content_text.strip():
+                    tool_msg["result_text"] = _redact_tui_verbose_text(content_text)
+            messages.append(tool_msg)
             continue
         # An assistant turn may carry only reasoning/thinking content with no
         # visible text (extended-thinking turns, thinking-only recovery
@@ -3946,6 +4178,23 @@ def _(rid, params: dict) -> dict:
 
 @method("session.list")
 def _(rid, params: dict) -> dict:
+    """List stored sessions for the resume picker / sidebar.
+
+    Optional params — omitting all of them keeps the legacy behaviour
+    (most-recently-started first, ``tool`` rows denied, default limit 200):
+
+      - ``sources``: list of source tags to include (e.g. ``["cli", "tui"]``).
+        Powers the picker's tab strip. The ``tool`` deny-list still applies
+        on top. A single-element list is pushed into SQL
+        (``list_sessions_rich(source=...)``); multi-element lists are
+        filtered gateway-side over a bounded scan (the DB layer only takes a
+        single ``source`` string).
+      - ``query``: case-insensitive *session-id* substring filter, mapped to
+        ``list_sessions_rich(id_query=...)``. The DB applies ``id_query``
+        only on its order-by-last-active path, so query results are ordered
+        by most recent activity. Title/preview search stays client-side.
+      - ``offset`` / ``limit``: pagination over the filtered list.
+    """
     db = _get_db()
     if db is None:
         return _db_unavailable_error(rid, code=5006)
@@ -3960,16 +4209,76 @@ def _(rid, params: dict) -> dict:
         # platform is added or a user names their own source.
         deny = frozenset({"tool"})
 
-        limit = int(params.get("limit", 200) or 200)
-        # Over-fetch modestly so per-source filtering doesn't leave us
-        # short; the compression-tip projection in ``list_sessions_rich``
-        # can also merge rows.
-        fetch_limit = max(limit * 2, 200)
-        rows = [
-            s
-            for s in db.list_sessions_rich(source=None, limit=fetch_limit)
-            if (s.get("source") or "").strip().lower() not in deny
-        ][:limit]
+        try:
+            limit = max(1, int(params.get("limit", 200) or 200))
+        except (TypeError, ValueError):
+            limit = 200
+        try:
+            offset = max(0, int(params.get("offset", 0) or 0))
+        except (TypeError, ValueError):
+            offset = 0
+        query = str(params.get("query") or "").strip()
+        raw_sources = params.get("sources")
+        sources: list = []
+        if isinstance(raw_sources, (list, tuple)):
+            sources = [
+                str(s).strip().lower() for s in raw_sources if str(s).strip()
+            ]
+
+        if not sources and not query and offset == 0:
+            # Legacy path (no filter params) — byte-for-byte today's
+            # behaviour. Over-fetch modestly so per-source filtering doesn't
+            # leave us short; the compression-tip projection in
+            # ``list_sessions_rich`` can also merge rows.
+            fetch_limit = max(limit * 2, 200)
+            rows = [
+                s
+                for s in db.list_sessions_rich(source=None, limit=fetch_limit)
+                if (s.get("source") or "").strip().lower() not in deny
+            ][:limit]
+            list_truncated = False
+        else:
+            # Filtered/paginated path. Single source pushes into SQL; the
+            # deny-list and multi-source filter run gateway-side, so keep
+            # scanning DB pages until the requested window is full (bounded
+            # by a generous safety cap so a pathological DB can't pin us).
+            source_arg = sources[0] if len(sources) == 1 else None
+            allowed = frozenset(sources) if sources else None
+            wanted = offset + limit
+
+            def _eligible(row: dict) -> bool:
+                src = (row.get("source") or "").strip().lower()
+                if src in deny:
+                    return False
+                return allowed is None or src in allowed
+
+            collected: list = []
+            db_offset = 0
+            page = max(wanted * 2, 200)
+            scan_capped = False
+            while len(collected) < wanted:
+                if db_offset >= 10_000:
+                    # Safety cap hit with the window still unfilled — report it
+                    # honestly (``truncated``) so the client can say "results
+                    # truncated" instead of silently serving an empty page.
+                    scan_capped = True
+                    break
+                batch = db.list_sessions_rich(
+                    source=source_arg,
+                    limit=page,
+                    offset=db_offset,
+                    # ``id_query`` only applies on the order-by-last-active
+                    # path; keep legacy started_at ordering when unfiltered.
+                    order_by_last_active=bool(query),
+                    id_query=query or None,
+                )
+                collected.extend(r for r in batch if _eligible(r))
+                if len(batch) < page:
+                    break
+                db_offset += page
+            rows = collected[offset : offset + limit]
+            list_truncated = scan_capped and len(collected) < wanted
+
         return _ok(
             rid,
             {
@@ -3981,13 +4290,131 @@ def _(rid, params: dict) -> dict:
                         "started_at": s.get("started_at") or 0,
                         "message_count": s.get("message_count") or 0,
                         "source": s.get("source") or "",
+                        # Picker row metadata (None-safe; older rows may
+                        # predate these columns).
+                        "cwd": s.get("cwd") or None,
+                        "last_active": s.get("last_active")
+                        or s.get("started_at")
+                        or 0,
+                        "ended_at": s.get("ended_at"),
+                        "model": s.get("model") or None,
                     }
                     for s in rows
-                ]
+                ],
+                # True when the bounded multi-source scan hit its safety cap
+                # before filling the requested window — the client should show
+                # "results truncated" instead of treating the page as final.
+                "truncated": list_truncated,
             },
         )
     except Exception as e:
         return _err(rid, 5006, str(e))
+
+
+@method("session.peek")
+def _(rid, params: dict) -> dict:
+    """DB-only preview of a stored session for the resume picker.
+
+    ``{session_id, head?, tail?}`` → session metadata plus the first ``head``
+    and last ``tail`` displayable messages (``user``/``assistant`` rows with
+    non-empty text content; tool spam and empty tool-call carriers are
+    skipped). Purely a read: no agent is constructed, no live session state
+    is created or switched — this powers the picker's Space preview, which
+    must stay cheap while the user scrolls.
+
+    Response shape::
+
+        {
+          "session": {id, title, source, model, cwd, started_at, ended_at,
+                      end_reason, message_count, last_active, cost_usd},
+          "head": [{id, role, content, truncated, timestamp}, ...],
+          "tail": [{...}],            # never overlaps head
+          "total_messages": <int>     # displayable (user/assistant) count
+        }
+    """
+    target = str(params.get("session_id") or "").strip()
+    if not target:
+        return _err(rid, 4006, "session_id required")
+    try:
+        head = max(0, int(params.get("head", 2) or 0))
+    except (TypeError, ValueError):
+        head = 2
+    try:
+        tail = max(0, int(params.get("tail", 2) or 0))
+    except (TypeError, ValueError):
+        tail = 2
+    db = _get_db()
+    if db is None:
+        return _db_unavailable_error(rid, code=5046)
+    try:
+        row = db.get_session(target)
+        if not row:
+            return _err(rid, 4007, "session not found")
+
+        msgs = db.get_messages(target)
+        last_active = (
+            (msgs[-1].get("timestamp") if msgs else None)
+            or row.get("started_at")
+            or 0
+        )
+
+        def _displayable(m: dict) -> bool:
+            if (m.get("role") or "") not in ("user", "assistant"):
+                return False
+            content = m.get("content")
+            if isinstance(content, str):
+                return bool(content.strip())
+            return bool(content)  # multimodal parts list
+
+        def _peek_msg(m: dict) -> dict:
+            content = m.get("content")
+            if not isinstance(content, str):
+                try:
+                    content = json.dumps(content, ensure_ascii=False)
+                except (TypeError, ValueError):
+                    content = str(content)
+            content = content or ""
+            return {
+                "id": m.get("id"),
+                "role": m.get("role") or "",
+                "content": content[:2000],
+                "truncated": len(content) > 2000,
+                "timestamp": m.get("timestamp"),
+            }
+
+        display = [m for m in msgs if _displayable(m)]
+        head_msgs = display[:head] if head else []
+        # Slice the remainder so head and tail never overlap, even when
+        # head + tail >= len(display).
+        tail_msgs = display[head:][-tail:] if tail else []
+
+        cost = row.get("actual_cost_usd")
+        if cost is None:
+            cost = row.get("estimated_cost_usd")
+
+        return _ok(
+            rid,
+            {
+                "session": {
+                    "id": row["id"],
+                    "title": row.get("title") or "",
+                    "source": row.get("source") or "",
+                    "model": row.get("model") or None,
+                    "cwd": row.get("cwd") or None,
+                    "started_at": row.get("started_at") or 0,
+                    "ended_at": row.get("ended_at"),
+                    "end_reason": row.get("end_reason"),
+                    "message_count": row.get("message_count") or 0,
+                    "last_active": last_active,
+                    "cost_usd": cost,
+                },
+                "head": [_peek_msg(m) for m in head_msgs],
+                "tail": [_peek_msg(m) for m in tail_msgs],
+                "total_messages": len(display),
+            },
+        )
+    except Exception as e:
+        return _err(rid, 5046, str(e))
 
 
 @method("session.most_recent")
@@ -4206,7 +4633,9 @@ def _(rid, params: dict) -> dict:
         display_history_prefix = display_history[
             : max(0, len(display_history) - len(history))
         ]
-        messages = _history_to_messages(display_history)
+        messages = _history_to_messages(
+            display_history, include_tool_output=bool(params.get("with_tool_output"))
+        )
         tokens = _set_session_context(target)
         try:
             # Pass the profile's db so the agent persists turns to the right
@@ -4354,6 +4783,22 @@ def _session_live_title(session: dict, key: str) -> str:
         except Exception:
             pass
     return title
+
+
+def _emit_title_refresh(sid: str) -> None:
+    """Push a session.info refresh after a title change (pending-title
+    application, auto-title landing, or a session.title rename) so clients'
+    window-title chrome updates immediately. Thread-safe (auto-title calls
+    this from its worker thread; _emit serializes on the stdout lock).
+    Never raises."""
+    try:
+        session = _sessions.get(sid)
+        agent = (session or {}).get("agent")
+        if session is None or agent is None:
+            return
+        _emit("session.info", sid, _session_info(agent, session))
+    except Exception:
+        pass
 
 
 def _session_live_item(sid: str, session: dict, current_sid: str = "") -> dict:
@@ -4581,15 +5026,18 @@ def _(rid, params: dict) -> dict:
     title = (params.get("title", "") or "").strip()
     if not title:
         return _err(rid, 4021, "title required")
+    sid = str(params.get("session_id") or "")
     try:
         if db.set_session_title(key, title):
             session["pending_title"] = None
+            _emit_title_refresh(sid)
             return _ok(rid, {"pending": False, "title": title})
         # rowcount == 0 can mean "same value" as well as "missing row".
         # Queue only when the session row truly does not exist yet.
         existing_row = db.get_session(key)
         if existing_row:
             session["pending_title"] = None
+            _emit_title_refresh(sid)
             return _ok(
                 rid,
                 {
@@ -4598,6 +5046,7 @@ def _(rid, params: dict) -> dict:
                 },
             )
         session["pending_title"] = title
+        _emit_title_refresh(sid)
         return _ok(rid, {"pending": True, "title": title})
     except ValueError as e:
         return _err(rid, 4022, str(e))
@@ -5993,9 +6442,19 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
                         text,
                         raw,
                         session.get("history", []),
+                        # Auto-title lands on a background thread — refresh
+                        # session.info when it does so clients' window-title
+                        # chrome (OSC 0/2) updates without waiting for the
+                        # next turn. _emit is stdout-lock-guarded (thread-safe).
+                        title_callback=lambda _title: _emit_title_refresh(sid),
                     )
                 except Exception:
                     pass
+
+            # The pending title (applied synchronously above) is visible NOW —
+            # refresh session.info so window-title chrome picks it up.
+            if status == "complete" and _pending:
+                _emit_title_refresh(sid)
 
             # CLI parity: when voice-mode TTS is on, speak the agent reply
             # (cli.py:_voice_speak_response).  Only the final text — tool
@@ -9138,6 +9597,17 @@ def _(rid, params: dict) -> dict:
         except Exception as e:
             return _ok(rid, {"output": f"Plugin command error: {e}"})
 
+    # /usage — answered in-process from the LIVE agent's session counters.
+    # The slash worker is a separate subprocess that resumes the session
+    # WITHOUT an agent, so it can never see current-session tokens/costs
+    # (it only printed the Nous credits block). `/usage full` still falls
+    # through to the worker for the detailed CLI page.
+    if _cmd_base == "usage" and _cmd_arg.strip().lower() not in {"full", "--full"}:
+        try:
+            return _ok(rid, {"output": _compact_usage_text(session)})
+        except Exception:
+            pass  # fall through to the slash worker
+
     worker = session.get("slash_worker")
     if not worker:
         try:
@@ -9877,6 +10347,67 @@ def _(rid, params: dict) -> dict:
         return _ok(rid, {"toolsets": items})
     except Exception as e:
         return _err(rid, 5031, str(e))
+
+
+@method("startup.catalog")
+def _(rid, params: dict) -> dict:
+    # Aggregate tools / skills / MCP servers for the native engine's startup panel
+    # (item 9). Opt-in RPC — only the opentui home screen calls it, so the Ink path
+    # is untouched. Each section is best-effort: a failing source yields an empty
+    # section rather than erroring the whole call.
+    tools: dict = {"total": 0, "toolsets": []}
+    try:
+        from toolsets import get_all_toolsets, get_toolset_info
+
+        # enabled toolsets for THIS session (or the config default), mirroring tools.list
+        session = _sessions.get(params.get("session_id", ""))
+        enabled = (
+            set(getattr(session["agent"], "enabled_toolsets", []) or [])
+            if session
+            else set(_load_enabled_toolsets() or [])
+        )
+        for name in sorted(get_all_toolsets().keys()):
+            info = get_toolset_info(name)
+            if not info:
+                continue
+            is_on = name in enabled if enabled else True
+            # the startup panel lists ENABLED toolsets with their tools (Ink parity)
+            tool_names = [str(t) for t in (info.get("resolved_tools") or [])]
+            tools["toolsets"].append(
+                {"name": name, "count": int(info["tool_count"]), "enabled": is_on, "tools": tool_names}
+            )
+            if is_on:
+                tools["total"] += int(info["tool_count"])
+    except Exception:
+        pass
+
+    skills: dict = {"total": 0, "categories": []}
+    try:
+        from hermes_cli.banner import get_available_skills
+
+        by_cat = get_available_skills() or {}
+        for cat in sorted(by_cat.keys()):
+            names = by_cat[cat] or []
+            skills["categories"].append({"name": cat, "count": len(names)})
+            skills["total"] += len(names)
+    except Exception:
+        pass
+
+    mcp_servers: list = []
+    try:
+        from hermes_cli.config import read_raw_config
+        from hermes_cli.tools_config import _parse_enabled_flag
+
+        raw_cfg = read_raw_config() or {}
+        servers = raw_cfg.get("mcp_servers")
+        if isinstance(servers, dict):
+            for name, cfg in servers.items():
+                if isinstance(cfg, dict) and _parse_enabled_flag(cfg.get("enabled", True), default=True):
+                    mcp_servers.append(str(name))
+    except Exception:
+        pass
+
+    return _ok(rid, {"tools": tools, "skills": skills, "mcp": {"servers": sorted(mcp_servers)}})
 
 
 @method("tools.show")

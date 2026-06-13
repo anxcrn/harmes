@@ -1,0 +1,145 @@
+/**
+ * ClarifyPrompt — the agent's clarifying question (spec §8 #6). A custom
+ * keyboard-driven list (NOT the native <select>) so that:
+ *   - long option text WRAPS instead of clipping at the right edge (F5),
+ *   - options are numbered + the selected row is highlighted with a real
+ *     background + accent (three signals, not just a ▸ glyph) (F5),
+ *   - the custom answer is an ALWAYS-PRESENT inline <input> in the same screen,
+ *     not a list row that toggles a separate view (F5),
+ *   - Up/Down/Enter are preventDefault'd so the arrows drive the option
+ *     selection and never leak to the transcript scrollbox (F6).
+ *
+ * Navigation: indices 0..N-1 are the choices; index N is the inline custom
+ * input. Down past the last choice lands on the input (and focuses it); Up from
+ * the input returns to the list. Enter on a choice answers it; Enter in the
+ * input submits the typed text. Esc/Ctrl+C cancels (empty answer). When there
+ * are no choices the input is the only control and is focused immediately.
+ * Answered via `clarify.respond {answer, request_id}` (the caller wires onAnswer).
+ */
+import { type InputRenderable } from '@opentui/core'
+import { useKeyboard } from '@opentui/solid'
+import { createEffect, createMemo, createSignal, For } from 'solid-js'
+
+import { useTheme } from '../theme.tsx'
+
+export function ClarifyPrompt(props: {
+  question: string
+  choices: string[] | null
+  onAnswer: (answer: string) => void
+  onCancel: () => void
+}) {
+  const theme = useTheme()
+  const choices = createMemo(() => props.choices ?? [])
+  const hasChoices = () => choices().length > 0
+  // The inline custom input sits at index === choices().length (the last row).
+  const inputIndex = () => choices().length
+  // Start on the first choice, or on the input when there are no choices.
+  const [selected, setSelected] = createSignal(hasChoices() ? 0 : 0)
+  let inputRef: InputRenderable | undefined
+
+  const onInput = () => selected() === inputIndex()
+
+  // Keep the native <input> focused exactly while it's the selected row, so
+  // keystrokes type into it (and leave the list while a choice is selected).
+  createEffect(() => {
+    if (onInput()) inputRef?.focus()
+    else inputRef?.blur()
+  })
+
+  const answerChoice = () => {
+    const c = choices()[selected()]
+    if (c !== undefined) props.onAnswer(c)
+  }
+  const submitCustom = () => props.onAnswer(inputRef?.value ?? '')
+
+  useKeyboard(key => {
+    if (key.name === 'escape' || (key.ctrl && key.name === 'c')) {
+      props.onCancel()
+      return
+    }
+    // Total rows = choices + the always-present custom input.
+    const total = choices().length + 1
+    if (key.name === 'up') {
+      setSelected(s => (s - 1 + total) % total)
+      key.preventDefault() // F6: never let the arrow reach the scrollbox
+      return
+    }
+    if (key.name === 'down') {
+      setSelected(s => (s + 1) % total)
+      key.preventDefault()
+      return
+    }
+    if (key.name === 'return') {
+      // On the input the native <input> onSubmit handles Enter; for a choice we
+      // answer here and preventDefault so the key doesn't also submit elsewhere.
+      if (!onInput()) {
+        answerChoice()
+        key.preventDefault()
+      }
+    }
+  })
+
+  return (
+    <box
+      style={{ borderColor: theme().color.border, flexDirection: 'column', flexShrink: 0, marginTop: 1, padding: 1 }}
+      border
+    >
+      {/* the question WRAPS within the bordered box width (F5) */}
+      <text fg={theme().color.label}>
+        <b>? {props.question}</b>
+      </text>
+
+      <box style={{ flexDirection: 'column', marginTop: 1 }}>
+        <For each={choices()}>
+          {(choice, i) => (
+            <box
+              style={{
+                backgroundColor: i() === selected() ? theme().color.selectionBg : 'transparent',
+                flexDirection: 'row',
+                paddingLeft: 1,
+                paddingRight: 1
+              }}
+            >
+              {/* numbered + accent-when-selected; the text wraps (F5) */}
+              <text fg={i() === selected() ? theme().color.accent : theme().color.muted}>{`${i() + 1}. `}</text>
+              <text
+                style={{ flexGrow: 1, minWidth: 0 }}
+                fg={i() === selected() ? theme().color.accent : theme().color.text}
+              >
+                {choice}
+              </text>
+            </box>
+          )}
+        </For>
+
+        {/* the custom answer is an inline input in the SAME screen (F5), the
+            last selectable row — focused while selected, typed into directly */}
+        <box
+          style={{
+            backgroundColor: onInput() ? theme().color.selectionBg : 'transparent',
+            flexDirection: 'row',
+            marginTop: hasChoices() ? 1 : 0,
+            paddingLeft: 1,
+            paddingRight: 1
+          }}
+        >
+          <text fg={onInput() ? theme().color.accent : theme().color.muted}>{'✎ '}</text>
+          <input
+            ref={el => (inputRef = el)}
+            focused={!hasChoices()}
+            style={{ flexGrow: 1, minWidth: 0 }}
+            placeholder={hasChoices() ? 'or type a custom answer…' : 'Type your answer…'}
+            placeholderColor={theme().color.muted}
+            textColor={theme().color.text}
+            cursorColor={theme().color.accent}
+            onSubmit={submitCustom}
+          />
+        </box>
+      </box>
+
+      <text fg={theme().color.muted}>
+        {onInput() ? '↑↓ select · Enter send · Esc cancel' : '↑↓ select · Enter choose · Esc cancel'}
+      </text>
+    </box>
+  )
+}
